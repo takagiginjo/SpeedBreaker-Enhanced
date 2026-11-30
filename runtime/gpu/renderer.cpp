@@ -2391,6 +2391,12 @@ namespace gpu::renderer
 )");
                 }
                 auto spirv = CompileGlsl(source, GLSLANG_STAGE_VERTEX, log);
+                if (spirv.empty() && source != vs.info.glsl)
+                {
+                    fprintf(stderr, "[enhanced] radial UV variant failed; using original vertex shader\n");
+                    log.clear();
+                    spirv = CompileGlsl(vs.info.glsl, GLSLANG_STAGE_VERTEX, log);
+                }
                 if (spirv.empty())
                     fprintf(stderr, "[renderer] vs_%016llx: GLSL compile failed:\n%s\n", (unsigned long long)vs.hash, log.c_str());
                 else
@@ -2496,6 +2502,12 @@ namespace gpu::renderer
                 preamble += "#define ALPHA_TEST\n";
             std::string log;
             auto spirv = CompileGlsl(*glsl, GLSLANG_STAGE_FRAGMENT, log, preamble);
+            if (spirv.empty() && ps.hash == gpu::bloom::kShotCombinePs && (bloomMask & 16u))
+            {
+                fprintf(stderr, "[enhanced] DOF variant failed; using original pixel shader\n");
+                log.clear();
+                spirv = CompileGlsl(ps.info.glsl, GLSLANG_STAGE_FRAGMENT, log, preamble);
+            }
             VkShaderModule module = VK_NULL_HANDLE;
             if (spirv.empty())
                 fprintf(stderr, "[renderer] ps_%016llx (variant %x): GLSL compile failed:\n%s\n",
