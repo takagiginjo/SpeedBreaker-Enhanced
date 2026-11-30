@@ -2794,6 +2794,7 @@ namespace gpu::renderer
         // and msaa in turn, a [perf] window (120 frames) each, so one run
         // shows the same standing picture and the same scene's GPU time
         // under all three (CubeAAAlt).
+        uint32_t s_cubeRenderFactor = 2;
         bool s_cubeAAAlt = false;
         bool s_cubeAAMsaaOk = true;
         int32_t s_shadowResolutionSetting = settings::kShadowResolutionDefault;
@@ -3077,6 +3078,7 @@ namespace gpu::renderer
                 s_scalePitchMax);
             fprintf(stderr, "[renderer] shadow resolution %s\n", ShadowResolutionName().c_str());
             UpdateShadowEdges();
+            s_cubeRenderFactor = settings::GetInt(settings::Id::ReflectionSupersampling) >= 4 ? 4u : 2u;
             if (const char* v = std::getenv("NFSMW_CUBE_AA"))
             {
                 s_cubeAAAlt = !strcmp(v, "alt");
@@ -3111,6 +3113,7 @@ namespace gpu::renderer
                 }
                 if (s_cubeAAAlt)
                     fprintf(stderr, "[renderer] cube AA alt (a test aid): off, ss%s in turn, 120 frames each\n", s_cubeAAMsaaOk ? ", msaa" : "");
+                fprintf(stderr, "[renderer] experimental reflection render scale %ux (guest cube remains 256)\n", s_cubeRenderFactor);
                 if (s_cubeAA != gpu::cube_aa::Mode::Off)
                     fprintf(stderr, "[renderer] cube AA %s: the pitch-%u surface under MSAA %s (%llu pixels shaded for six faces, %llu samples)\n",
                         gpu::cube_aa::ModeName(s_cubeAA), gpu::cube_aa::kPitch,
@@ -3249,7 +3252,7 @@ namespace gpu::renderer
                 rt->guestWidth = size.width;
                 rt->guestHeight = size.height;
                 if (s_cubeAA == gpu::cube_aa::Mode::Supersample)
-                    rt->scale.x = rt->scale.y = gpu::AxisScale{ gpu::cube_aa::kFactor, 1 };
+                    rt->scale.x = rt->scale.y = gpu::AxisScale{ s_cubeRenderFactor, 1 };
             }
             // (Rounded up: a pitch that isn't whole blocks at 1.5x still
             // has room for its last host column.)
@@ -9148,7 +9151,7 @@ void main()
             {
                 // (At Internal Resolution 1x no other source is scaled.)
                 gpu::RenderScale cube;
-                cube.x = cube.y = gpu::AxisScale{ gpu::cube_aa::kFactor, 1 };
+                cube.x = cube.y = gpu::AxisScale{ s_cubeRenderFactor, 1 };
                 PrewarmResolvePipelines(cube);
             }
         }
