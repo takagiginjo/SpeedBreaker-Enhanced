@@ -62,6 +62,8 @@ namespace settings
         ShadowResolution,
         ReflectionSupersampling,
         EnhancedBloom,
+        MotionBlurStrength,
+        EnhancedDof,
         ShadowEdges,     // the sun shadow's edges: Smooth (PCF) or Classic (gpu/shadow_auto.h ShadowEdgesSmooth)
         SharpUi,         // Sharper UI: the front end's magnified art reconstructed (gpu/sharp_ui.h)
         MovieUpscaling,  // how movies are enlarged while they play at 1x (video/upscale.h MoviePass)
