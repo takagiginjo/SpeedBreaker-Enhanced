@@ -2364,6 +2364,8 @@ namespace gpu::renderer
         // A pixel shader variant: colour outputs only for bound attachments
         // (Metal rejects others), inputs only for interpolators the vertex
         // shader writes, and the alpha test compiled in only when enabled.
+        bool VectorDebugEnabled();
+
         VkShaderModule VertexModule(Shader& vs)
         {
             std::lock_guard lock(vs.compileMutex);
