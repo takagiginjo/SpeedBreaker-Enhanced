@@ -344,7 +344,7 @@ namespace update
 
     void StartCheck()
     {
-        Start(Kind::Pressed);
+        fprintf(stderr, "[update] upstream updates disabled in Enhanced builds\n");
     }
 
     Status GetStatus()
@@ -371,10 +371,8 @@ namespace update
 
     void NoteWindowUp()
     {
-        if (s_windowUp)
-            return;
-        s_windowUp = true;
-        s_windowUpAt = std::chrono::steady_clock::now();
+        // Enhanced builds must never replace themselves with upstream binaries.
+        return;
     }
 
     void Tick()
