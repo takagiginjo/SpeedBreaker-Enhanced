@@ -92,6 +92,34 @@ jobs:
               print(p,line,value)
           print("Matches are leads only; constants may reside in guest memory.")
           PY
+      - name: Export compact floating-point candidates
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import re, json
+          dst = Path("diagnostics")
+          dst.mkdir(exist_ok=True)
+          matches = []
+          # Export a compact local source excerpt rather than committing proprietary output.
+          # Include function identity and nearby instructions so candidates can be reviewed.
+          pat = re.compile(r'(?i)0x(?:41c80000|3f8ccccd|3f800000)')
+          for path in Path("ppc").glob("*.cpp"):
+              rows = path.read_text(errors="replace").splitlines()
+              for i, row in enumerate(rows):
+                  if pat.search(row):
+                      matches.append({"file":path.name,"line":i+1,"nearby":rows[max(0,i-18):i+19]})
+          (dst/"float-candidates.json").write_text(json.dumps(matches,indent=2))
+          print("Candidate excerpts:",len(matches))
+          for item in matches[:20]:
+              print(item["file"], item["line"])
+          PY
+      - name: Upload private diagnostic excerpts
+        uses: actions/upload-artifact@v4
+        with:
+          name: speedbreaker-private-float-candidates
+          path: diagnostics/float-candidates.json
+          retention-days: 1
+          if-no-files-found: error
       - name: Remove temporary game inputs and generated code
         if: always()
         run: rm -rf game/files ppc
