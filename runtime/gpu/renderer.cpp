@@ -2531,6 +2531,35 @@ vec4 sbRadialGroup(int first, int last)
     return sum / float(last - first);
 }
 )");
+                    // Reconstruct the cinematic defocus directly from the full
+                    // scene instead of enlarging the already blurred half-size image.
+                    if (ps.hash == gpu::bloom::kShotCombinePs && (bloomMask & 16u))
+                    {
+                        const std::string needle = "sbBloomTex(t2d_4, ";
+                        const size_t at = enhancedSource.find(needle);
+                        const size_t entry = enhancedSource.find("void main()");
+                        if (at != std::string::npos && entry != std::string::npos)
+                        {
+                            enhancedSource.replace(at, needle.size(), "sbEnhancedDof(t2d_4, ");
+                            enhancedSource.insert(entry, R"(
+vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
+{
+    if ((pc.flags & 64u) == 0u)
+        return sbBloomTex(original, uv, bias);
+    vec4 sum = texture(t2d_0, uv, fetchLodBias(0u));
+    // Three concentric rings, 8 samples each. Radius in guest scene pixels.
+    for (int ring = 1; ring <= 3; ++ring)
+        for (int j = 0; j < 8; ++j)
+        {
+            float angle = (float(j) + 0.5 * float(ring & 1)) * 0.7853981634;
+            vec2 offset = vec2(cos(angle), sin(angle)) * float(ring) * 2.0 / vec2(1280.0, 720.0);
+            sum += texture(t2d_0, clamp(uv + offset, vec2(0.0), vec2(1.0)), fetchLodBias(0u));
+        }
+    return sum / 25.0;
+}
+)");
+                        }
+                    }
                     glsl = &enhancedSource;
                 }
             }
@@ -11820,7 +11849,10 @@ void main()
         pc.posScale[2] = 2.0f * ox / w - 1.0f;
         pc.posScale[3] = 2.0f * oy / h - 1.0f;
         pc.flags = 1u | (vte.vtx_w0_fmt ? 2u : 0u) | (vte.vtx_xy_fmt ? 4u : 0u) | (vte.vtx_z_fmt ? 8u : 0u);
-        if (s_vs->hash == 0x3e592c3c1a30f675ull && s_ps->hash == gpu::bloom::kCombinePs &&
+        if (s_ps->hash == gpu::bloom::kShotCombinePs && settings::GetBool(settings::Id::EnhancedDof))
+            pc.flags |= 64u;
+        if (s_vs->hash == 0x3e592c3c1a30f675ull &&
+            (s_ps->hash == gpu::bloom::kCombinePs || s_ps->hash == gpu::bloom::kShotCombinePs) &&
             (s_vs->info.interpolatorMask & 15u) == 15u)
         {
             const uint32_t strength = uint32_t(std::clamp(settings::GetInt(settings::Id::MotionBlurStrength), 0, 400));
