@@ -3118,8 +3118,8 @@ namespace gpu::renderer
                     fprintf(stderr, "[renderer] cube AA %s: the pitch-%u surface under MSAA %s (%llu pixels shaded for six faces, %llu samples)\n",
                         gpu::cube_aa::ModeName(s_cubeAA), gpu::cube_aa::kPitch,
                         s_cubeAA == gpu::cube_aa::Mode::Msaa ? "draws into 4-sample images, resolved each pass"
-                            : "renders 2x2 host pixels a guest pixel, averaged by its resolve",
-                        (unsigned long long)gpu::cube_aa::ShadedPixels(s_cubeAA), (unsigned long long)gpu::cube_aa::StoredSamples(s_cubeAA));
+                            : "renders supersampled host pixels, averaged by its resolve",
+                        (unsigned long long)gpu::cube_aa::ShadedPixels(s_cubeAA) * (s_cubeAA == gpu::cube_aa::Mode::Supersample ? s_cubeRenderFactor * s_cubeRenderFactor / 4 : 1), (unsigned long long)gpu::cube_aa::StoredSamples(s_cubeAA) * (s_cubeAA == gpu::cube_aa::Mode::Supersample ? s_cubeRenderFactor * s_cubeRenderFactor / 4 : 1));
             }
             // NFSMW_BLOOM (gpu/bloom.h, GitHub #106; unset: auto).
             if (const char* v = std::getenv("NFSMW_BLOOM"))
