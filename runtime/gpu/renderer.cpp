@@ -3121,6 +3121,11 @@ namespace gpu::renderer
                             : "renders supersampled host pixels, averaged by its resolve",
                         (unsigned long long)gpu::cube_aa::ShadedPixels(s_cubeAA) * (s_cubeAA == gpu::cube_aa::Mode::Supersample ? s_cubeRenderFactor * s_cubeRenderFactor / 4 : 1), (unsigned long long)gpu::cube_aa::StoredSamples(s_cubeAA) * (s_cubeAA == gpu::cube_aa::Mode::Supersample ? s_cubeRenderFactor * s_cubeRenderFactor / 4 : 1));
             }
+            if (settings::GetBool(settings::Id::EnhancedBloom))
+            {
+                s_bloomAuto = false;
+                s_bloom = gpu::bloom::kFill | gpu::bloom::kScale | gpu::bloom::kFilter;
+            }
             // NFSMW_BLOOM (gpu/bloom.h, GitHub #106; unset: auto).
             if (const char* v = std::getenv("NFSMW_BLOOM"))
                 if (!gpu::bloom::ParseMode(v, s_bloom, s_bloomAlt, s_bloomAuto))
