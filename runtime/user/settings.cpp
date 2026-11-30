@@ -368,6 +368,10 @@ namespace settings
               .table = "video", .key = "shadow_resolution", .label = "Shadow Resolution",
               .description = "Sharper sun shadows: draw the game's 1600x1600 shadow map at 1.5x or 2x. 1x is the 360's map, spread over the whole picture so shadows reach its sides, which makes them a little softer than on the 360. Higher settings use more GPU time and memory. Auto: 2x when Internal Resolution renders at 2x or more (on a Mac, a wider 3600x1600 map instead: as sharp across the picture for less GPU time), otherwise 1x; always 1x on Steam Deck and Steam Frame.",
               .env = "NFSMW_SHADOW_RESOLUTION", .defaultValue = kShadowResolutionDefault, .entries = kShadowResolutionEntries },
+            { .id = Id::ReflectionSupersampling, .category = Category::Graphics, .type = Type::Int, .apply = Apply::Restart,
+              .table = "video", .key = "reflection_supersampling", .label = "Reflection Supersampling",
+              .description = "Experimental cube rendering scale. 2x is original SpeedBreaker; 4x renders at 1024 per face before resolving to the original 256 texture. Requires supersample cube AA.",
+              .env = "NFSMW_REFLECTION_SUPERSAMPLING", .defaultValue = 2, .min = 2, .max = 4, .step = 2, .unit = "x" },
             // Shadow Edges (gpu/shadow_auto.h ShadowEdgesSmooth): the receivers' PCF or the 360's tests, switched live.
             { .id = Id::ShadowEdges, .category = Category::Graphics, .type = Type::Enum, .apply = Apply::Live,
               .table = "video", .key = "shadow_edges", .label = "Shadow Edges",
