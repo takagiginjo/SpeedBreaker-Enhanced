@@ -71,55 +71,46 @@ jobs:
           test -d ppc
           test -n "$(find ppc -type f -name '*.cpp' -print -quit)"
           echo "PASS: Recompilation completed"
-      - name: Inspect generated PowerPC code
+      - name: Rank floating-point function patterns
         run: |
           python - <<'PY'
           import re, collections
           from pathlib import Path
-          files = list(Path("ppc").rglob("*.cpp"))
-          print("Generated translation units:", len(files))
-          ops = collections.Counter()
-          candidates = []
-          for p in files:
-              s = p.read_text(errors="replace")
-              for m in re.finditer(r'(?im)^\s*//\s*(?:[0-9a-f]+\s*:?\s*)?(lfs|fmuls?|fmadds?|fcmpu|fcmpo|fsubs?)\b', s):
-                  ops[m.group(1).lower()] += 1
-              for m in re.finditer(r'(?i)\b(?:0x41c80000|0x3f8ccccd|0x3f800000)\b', s):
-                  candidates.append((p.name, s.count('\n',0,m.start())+1,m.group()))
-          print("Floating point instruction comments:", dict(ops))
-          print("Literal bit-pattern matches:", len(candidates))
-          for p,line,value in candidates[:100]:
-              print(p,line,value)
-          print("Matches are leads only; constants may reside in guest memory.")
+          ranked = []
+          headers = 0
+          for p in Path("ppc").rglob("*.cpp"):
+              fn = None
+              ops = []
+              def finish():
+                  if not fn: return
+                  counts = collections.Counter(op for op, args in ops)
+                  loads = counts["lfs"]
+                  mul = counts["fmuls"] + counts["fmul"]
+                  cmp = counts["fcmpu"] + counts["fcmpo"]
+                  stores = counts["stfs"]
+                  if not (loads >= 4 and mul >= 4 and cmp and stores >= 2): return
+                  repeated = collections.Counter(args.split(",",1)[-1].strip() for op,args in ops if op == "lfs")
+                  repeats = max(repeated.values(), default=0)
+                  score = min(mul,12) + min(stores,8) + min(cmp,4)*2 + min(repeats,4)*3
+                  ranked.append((score,fn,p.name,loads,mul,cmp,stores,repeats,len(ops)))
+              for line in p.read_text(errors="replace").splitlines():
+                  h = re.search(r'\b(?:PPC_FUNC(?:_IMPL)?\s*\(\s*|void\s+)((?:__imp__)?sub_[0-9A-Fa-f]+)\b',line)
+                  if h:
+                      finish()
+                      fn = h.group(1)
+                      ops = []
+                      headers += 1
+                  m = re.match(r'\s*//\s*(?:[0-9a-fA-F]+:?\s+)?([a-z][a-z0-9.]*)\s*(.*)',line)
+                  if m and fn: ops.append(m.groups())
+              finish()
+          print("Recognized function headers:",headers)
+          print("Candidate functions:",len(ranked))
+          print("score function file loads multiplies compares stores repeated_loads instructions")
+          for item in sorted(ranked,reverse=True)[:80]:
+              print(*item)
+          if not headers: raise SystemExit("Function header parser did not match generated format")
+          print("Heuristic ranking only; no rendering-pass correlation or patch addresses verified.")
           PY
-      - name: Export compact floating-point candidates
-        run: |
-          python - <<'PY'
-          from pathlib import Path
-          import re, json
-          dst = Path("diagnostics")
-          dst.mkdir(exist_ok=True)
-          matches = []
-          # Export a compact local source excerpt rather than committing proprietary output.
-          # Include function identity and nearby instructions so candidates can be reviewed.
-          pat = re.compile(r'(?i)0x(?:41c80000|3f8ccccd|3f800000)')
-          for path in Path("ppc").glob("*.cpp"):
-              rows = path.read_text(errors="replace").splitlines()
-              for i, row in enumerate(rows):
-                  if pat.search(row):
-                      matches.append({"file":path.name,"line":i+1,"nearby":rows[max(0,i-18):i+19]})
-          (dst/"float-candidates.json").write_text(json.dumps(matches,indent=2))
-          print("Candidate excerpts:",len(matches))
-          for item in matches[:20]:
-              print(item["file"], item["line"])
-          PY
-      - name: Upload private diagnostic excerpts
-        uses: actions/upload-artifact@v4
-        with:
-          name: speedbreaker-private-float-candidates
-          path: diagnostics/float-candidates.json
-          retention-days: 1
-          if-no-files-found: error
       - name: Remove temporary game inputs and generated code
         if: always()
         run: rm -rf game/files ppc
