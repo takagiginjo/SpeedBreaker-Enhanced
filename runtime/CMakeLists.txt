@@ -269,6 +269,16 @@ if(WIN32)
     # FFmpeg's own (avcodec: ole32, user32; avutil: user32, bcrypt).
     # winhttp: the update check's transport (update/fetch_windows.cpp).
     target_link_libraries(SpeedBreaker PRIVATE winmm dbghelp synchronization bcrypt user32 shell32 ole32 advapi32 winhttp)
+    # clang-cl emits compiler-rt helpers for unsigned 128-bit division.
+    execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-resource-dir
+        OUTPUT_VARIABLE SB_CLANG_RESOURCE_DIR OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE SB_CLANG_RESOURCE_RESULT)
+    if(NOT SB_CLANG_RESOURCE_RESULT EQUAL 0)
+        message(FATAL_ERROR "Cannot locate clang compiler runtime")
+    endif()
+    find_library(SB_CLANG_BUILTINS NAMES clang_rt.builtins-x86_64
+        PATHS "${SB_CLANG_RESOURCE_DIR}/lib/windows" NO_DEFAULT_PATH REQUIRED)
+    target_link_libraries(SpeedBreaker PRIVATE "${SB_CLANG_BUILTINS}")
 endif()
 if(IOS)
     # The CPU level both the iPad Pro (M2) and the iPhone 15 Pro (A17 Pro)
