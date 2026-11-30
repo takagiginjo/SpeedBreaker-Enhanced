@@ -2365,6 +2365,7 @@ namespace gpu::renderer
         // (Metal rejects others), inputs only for interpolators the vertex
         // shader writes, and the alpha test compiled in only when enabled.
         bool VectorDebugEnabled();
+        bool VectorHybridEnabled();
 
         VkShaderModule VertexModule(Shader& vs)
         {
@@ -2454,7 +2455,8 @@ vec2 sbClipUv(vec4 p)
     {
         vec2 a = sbClipUv(o_position), b = sbClipUv(sbPrevious);
         if (all(lessThan(abs(a), vec2(1e6))) && all(lessThan(abs(b), vec2(1e6))))
-            sbVelocity = clamp(a - b, vec2(-1.0), vec2(1.0));
+            sbVelocity = clamp((a - b) * (((pc.flags & 256u) != 0u) ?
+                vec2(uintBitsToFloat(pc.vfRedirect[0].w), uintBitsToFloat(pc.vfRedirect[1].w)) : vec2(1.0)), vec2(-1.0), vec2(1.0));
     }
 )");
                     }
@@ -2592,6 +2594,33 @@ vec2 sbClipUv(vec4 p)
                     enhancedSource.insert(mainAt, R"(
 vec4 sbRadialGroup(int first, int last)
 {
+#ifdef SB_VECTOR_HYBRID
+    if ((pc.flags & 512u) != 0u)
+    {
+        vec2 uv = i_i0.xy;
+        uint packed = sbVelocityAt(uv);
+        if ((packed & 65535u) != 65535u)
+        {
+            vec2 v = vec2(float(packed & 255u), float((packed >> 8u) & 255u));
+            v = (v - 127.0) / 127.0 * 0.125;
+            float strength = float((pc.flags >> 16u) & 511u) * 0.005;
+            vec4 sum = vec4(0.0);
+            float weight = 0.0;
+            for (int k = first; k < last; ++k)
+            {
+                vec2 p = clamp(uv - v * strength * (float(k + 1) / 31.0), vec2(0.0), vec2(1.0));
+                uint tap = sbVelocityAt(p);
+                if ((tap & 65535u) != 65535u &&
+                    abs(float(tap >> 16u) - float(packed >> 16u)) <= 128.0)
+                {
+                    sum += texture(t2d_0, p, fetchLodBias(0u));
+                    weight += 1.0;
+                }
+            }
+            return weight > 0.0 ? sum / weight : texture(t2d_0, uv, fetchLodBias(0u));
+        }
+    }
+#endif
     vec2 base = i_i0.xy;
     vec2 delta = i_i3.zw - base;
     vec4 sum = vec4(0.0);
@@ -2642,6 +2671,43 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                 const size_t out = vectorSource.find(output);
                 if (entry != std::string::npos && out != std::string::npos)
                 {
+                    if (VectorHybridEnabled())
+                    {
+                        vectorSource.replace(out, output.size(), R"(
+    o_c0 = o_color[0];
+    if ((pc.flags & 256u) != 0u)
+    {
+        ivec2 p = ivec2(gl_FragCoord.xy);
+        if (all(lessThan(p, imageSize(sbVelocityImage))) && all(greaterThanEqual(p, ivec2(0))))
+        {
+            uint code = 65535u;
+            if ((pc.flags & 128u) != 0u)
+            {
+                uvec2 q = uvec2(round(clamp(sbVelocity / 0.125, -1.0, 1.0) * 127.0 + 127.0));
+                code = q.x | (q.y << 8u);
+            }
+            uint z = uint(clamp(gl_FragCoord.z, 0.0, 1.0) * 65534.0);
+            imageAtomicMin(sbVelocityImage, p, (z << 16u) | code);
+        }
+    }
+)");
+                        // Put the storage declaration before the radial helper.
+                        size_t helper = vectorSource.find("vec4 sbRadialGroup(");
+                        size_t decl = helper == std::string::npos ? entry : helper;
+                        vectorSource.insert(decl, R"(
+#define SB_VECTOR_HYBRID
+layout(set = 1, binding = 126, r32ui) uniform uimage2D sbVelocityImage;
+layout(location = 16) in vec2 sbVelocity;
+uint sbVelocityAt(vec2 uv)
+{
+    ivec2 n = imageSize(sbVelocityImage);
+    return imageLoad(sbVelocityImage, clamp(ivec2(uv * vec2(n)), ivec2(0), n - 1)).r;
+}
+)");
+                        glsl = &vectorSource;
+                    }
+                    else
+                    {
                     vectorSource.replace(out, output.size(), R"(
     o_c0 = o_color[0];
     if ((pc.flags & 128u) != 0u)
@@ -2650,6 +2716,7 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
 )");
                     vectorSource.insert(entry, "layout(location = 16) in vec2 sbVelocity;\n");
                     glsl = &vectorSource;
+                    }
                 }
             }
             auto spirv = CompileGlsl(*glsl, GLSLANG_STAGE_FRAGMENT, log, preamble);
@@ -2773,6 +2840,8 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                     if (stages)
                         bindings.push_back({ d * 32 + n, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stages, nullptr });
                 }
+            if (VectorHybridEnabled())
+                bindings.push_back({ 126, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr });
             if (uiMask)
                 bindings.push_back({ 127, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr });
             VkDescriptorSetLayoutCreateInfo dslci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
@@ -10597,8 +10666,17 @@ void main()
     {
         // Opt-in rigid geometry replay. CPU history is separate from the
         // GPU ring, whose lifetime is only a command-buffer submission.
+        bool VectorHybridEnabled()
+        {
+            static const bool enabled = [] {
+                const char* v = std::getenv("NFSMW_VECTOR_HYBRID");
+                return v && v[0] == '1';
+            }();
+            return enabled;
+        }
         bool VectorDebugEnabled()
         {
+            if (VectorHybridEnabled()) return true;
             static const bool enabled = [] {
                 const char* v = std::getenv("NFSMW_VECTOR_DEBUG");
                 return v && v[0] == '1';
@@ -10612,6 +10690,38 @@ void main()
         };
         std::unordered_map<uint64_t, VectorHistoryEntry> s_vectorPrev, s_vectorCur;
         uint32_t s_vectorMatched = 0;
+        Image s_vectorImage;
+        uint64_t s_vectorImageFrame = ~uint64_t(0);
+        bool s_vectorImageWritten = false;
+        bool s_vectorImageReadable = false;
+
+        // Fixed 2x scene for this first experiment. Other resolutions retain
+        // radial blur; the storage descriptor still has a valid image.
+        void PrepareVectorImage()
+        {
+            if (!VectorHybridEnabled()) return;
+            if (!s_vectorImage.view || s_vectorImageFrame != s_frame)
+            {
+                EndPass();
+                Begin();
+                if (!s_vectorImage.view)
+                {
+                    s_vectorImage = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, {2560, 1440, 1}, 1,
+                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                        VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
+                    ToGeneral(s_vectorImage.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+                }
+                FullBarrier();
+                VkClearColorValue clear{};
+                clear.uint32[0] = 0xFFFFFFFFu;
+                VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdClearColorImage(s_cmd, s_vectorImage.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
+                FullBarrier();
+                s_vectorImageFrame = s_frame;
+                s_vectorImageWritten = false;
+                s_vectorImageReadable = false;
+            }
+        }
 
         struct HfrConst { uint16_t index; uint32_t v[4]; };
         struct HfrDraw { uint64_t key, vsc, psc, vb; bool rel; std::vector<HfrConst> vs; };
@@ -11472,6 +11582,16 @@ void main()
         if (pipeline == VK_NULL_HANDLE)
             return skip(5, "pipeline creation failed");
         const TextureLayout& layout = *layoutChoice;
+        PrepareVectorImage();
+        const bool vectorCompose = VectorHybridEnabled() && s_vectorImageWritten &&
+            (s_ps->hash == gpu::bloom::kCombinePs || s_ps->hash == gpu::bloom::kShotCombinePs);
+        if (vectorCompose && !s_vectorImageReadable)
+        {
+            EndPass();
+            Begin();
+            FullBarrier();
+            s_vectorImageReadable = true;
+        }
         // UI-C: the accumulator this draw's variant writes (binding 127).
         VkDescriptorImageInfo uiMaskInfo{ VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL };
         if ((key.pad >> 2) & 3)
@@ -11664,10 +11784,11 @@ void main()
         uint32_t vectorRing = 0;
         // Scope to opaque depth-writing scene geometry. No reflections,
         // shadow maps, HUD, full-screen quads or relative constant shaders.
-        if (VectorDebugEnabled() && color[0] && depth && color[0]->base == 0 &&
+        const bool vectorGeometry = VectorDebugEnabled() && color[0] && depth && color[0]->base == 0 &&
             color[0]->pitch == 1280 && depthControl.z_enable && depthControl.z_write_enable &&
             count > 6 && ((pc.indexInfo >> 3) & 3u) == 0 &&
-            !s_vs->info.constRelative && !s_ps->info.constRelative)
+            (!VectorHybridEnabled() || (color[0]->width == 2560 && hostSamples == 1));
+        if (vectorGeometry && !s_vs->info.constRelative && !s_ps->info.constRelative)
         {
             auto mix = [](uint64_t h, uint64_t x) { return (h ^ x) * 1099511628211ull; };
             uint64_t id = mix(mix(s_vs->hash, s_ps->hash), count);
@@ -12049,6 +12170,20 @@ void main()
         pc.posScale[3] = 2.0f * oy / h - 1.0f;
         pc.flags = 1u | (vte.vtx_w0_fmt ? 2u : 0u) | (vte.vtx_xy_fmt ? 4u : 0u) | (vte.vtx_z_fmt ? 8u : 0u);
         if (previousVector) pc.flags |= 128u;
+        if (VectorHybridEnabled() && vectorGeometry)
+        {
+            pc.flags |= 256u;
+            float fx = w * scaleX / 2560.0f, fy = h * scaleY / 1440.0f;
+            memcpy(&pc.vfRedirect[0][3], &fx, 4);
+            memcpy(&pc.vfRedirect[1][3], &fy, 4);
+            s_vectorImageWritten = true;
+            s_vectorImageReadable = false;
+        }
+        if (vectorCompose && color[0] && color[0]->width == 2560)
+        {
+            pc.flags |= 512u;
+            pc.flags |= uint32_t(std::clamp(settings::GetInt(settings::Id::MotionBlurStrength), 0, 400)) << 16;
+        }
         if (s_ps->hash == gpu::bloom::kShotCombinePs && settings::GetBool(settings::Id::EnhancedDof))
             pc.flags |= 64u;
         if (s_vs->hash == 0x3e592c3c1a30f675ull &&
@@ -12934,7 +13069,7 @@ void main()
             uint32_t setOffset = ~0u;
             VkPipelineLayout textureLayout = VK_NULL_HANDLE;
             uint32_t textureCount = ~0u;
-            VkDescriptorImageInfo textures[97];
+            VkDescriptorImageInfo textures[98];
             DrawConstants pc{};
         };
         static_assert(sizeof(BoundState) <= 4096, "BoundState must fit the one page it is aligned to");
@@ -13031,7 +13166,7 @@ void main()
         }
 #endif
 
-        VkWriteDescriptorSet writes[97];
+        VkWriteDescriptorSet writes[98];
         uint32_t writeCount = 0;
         for (uint32_t d = 0; d < 3; d++)
             for (uint32_t n = 0; n < 32; n++)
@@ -13045,6 +13180,16 @@ void main()
                 wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 wds.pImageInfo = &textureInfos[d * 32 + n];
             }
+        VkDescriptorImageInfo vectorInfo{VK_NULL_HANDLE, s_vectorImage.view, VK_IMAGE_LAYOUT_GENERAL};
+        if (VectorHybridEnabled())
+        {
+            VkWriteDescriptorSet& wds = writes[writeCount++];
+            wds = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            wds.dstBinding = 126;
+            wds.descriptorCount = 1;
+            wds.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            wds.pImageInfo = &vectorInfo;
+        }
         if (uiMaskInfo.imageView)
         {
             VkWriteDescriptorSet& wds = writes[writeCount++];
