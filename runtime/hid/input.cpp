@@ -976,8 +976,16 @@ namespace
     // game's own predicate, hid/player_slots.h), the other controllers as
     // XInput users 1-3, and their rumble. Outside split screen nothing is
     // open and this returns at once: single player is v0.1.7's.
+    constexpr uint16_t ScaleRumble(uint16_t value, int strength)
+    {
+        return uint16_t((uint32_t(value) * uint32_t(strength < 0 ? 0 : strength > 100 ? 100 : strength) + 50u) / 100u);
+    }
+    static_assert(ScaleRumble(65535, 50) == 32768);
+    static_assert(ScaleRumble(65535, 100) == 65535);
+    static_assert(ScaleRumble(65535, 0) == 0);
+
     void UpdateOtherPlayers(bool blocked, bool menuClosed, float deadzone, float triggerDeadzone, bool vibration,
-        bool vibrationChanged, const std::string padTaken[hid::PlayerSlots::kUsers])
+        bool vibrationChanged, int strength, const std::string padTaken[hid::PlayerSlots::kUsers])
     {
         constexpr int kUsers = hid::PlayerSlots::kUsers;
         const int64_t now = guesttime::NowNs();
@@ -1124,7 +1132,7 @@ namespace
         for (OtherPad& o : s_others)
             if (o.user && dirty[o.user])
             {
-                const uint16_t l = vibration ? low[o.user] : 0, h = vibration ? high[o.user] : 0;
+                const uint16_t l = vibration ? ScaleRumble(low[o.user], strength) : 0, h = vibration ? ScaleRumble(high[o.user], strength) : 0;
                 if (s_virtualOnly)
                 {
                     static uint64_t logged[kUsers] = { ~0ull, ~0ull, ~0ull, ~0ull };
@@ -1426,6 +1434,13 @@ namespace hid
             rumble = true;  // stop (or restart) a rumble under way
             vibrationChanged = true;
         }
+        static int strength = -1;
+        if (int next = settings::GetInt(settings::Id::VibrationStrength); next != strength)
+        {
+            strength = next;
+            rumble = true;
+            vibrationChanged = true;
+        }
         if (rumble && s_vpads[0].joystick)
         {
             // What the game asked for and what the controller gets, on
@@ -1444,7 +1459,8 @@ namespace hid
         MaybeRumbleNote(vibration);
         if (!vibration)
             low = high = 0;
-        if (rumble && s_gamepad && !SDL_RumbleGamepad(s_gamepad, low, high, low || high ? 5000 : 0))
+        const uint16_t padLow = ScaleRumble(low, strength), padHigh = ScaleRumble(high, strength);
+        if (rumble && s_gamepad && !SDL_RumbleGamepad(s_gamepad, padLow, padHigh, padLow || padHigh ? 5000 : 0))
         {
             // A pad that says it has motors but refuses them: once per session, with SDL's reason.
             static bool told = false;
@@ -1460,7 +1476,7 @@ namespace hid
         wheel::Rumble(low, high, vibration);
         wheel::Update();
 
-        UpdateOtherPlayers(blocked, menuClosed, deadzone, triggerDeadzone, vibration, vibrationChanged, padTaken);
+        UpdateOtherPlayers(blocked, menuClosed, deadzone, triggerDeadzone, vibration, vibrationChanged, strength, padTaken);
     }
 }
 
