@@ -2500,8 +2500,48 @@ namespace gpu::renderer
                     preamble += std::format("#define IN{}\n", i);
             if (alphaTest)
                 preamble += "#define ALPHA_TEST\n";
+            // Enhanced radial sampling: retain the original seven tap weights,
+            // but integrate each tap over a contiguous part of the same ray.
+            std::string enhancedSource;
+            if (ps.hash == gpu::bloom::kCombinePs || ps.hash == gpu::bloom::kShotCombinePs)
+            {
+                enhancedSource = *glsl;
+                const char* coords[] = {"0].z, r[0].w", "1].x, r[1].y", "1].z, r[1].w",
+                    "2].x, r[2].y", "2].z, r[2].w", "3].x, r[3].y", "3].z, r[3].w"};
+                const int ends[] = {0, 4, 8, 13, 17, 22, 26, 31};
+                bool complete = (inputs & 15u) == 15u;
+                for (int j = 0; j < 7 && complete; ++j)
+                {
+                    const std::string needle = std::string("texture(t2d_0, vec2(r[") + coords[j] + "), fetchLodBias(0u))";
+                    const size_t at = enhancedSource.find(needle);
+                    if (at == std::string::npos) { complete = false; break; }
+                    enhancedSource.replace(at, needle.size(), std::format("sbRadialGroup({}, {})", ends[j], ends[j+1]));
+                }
+                const size_t mainAt = enhancedSource.find("void main()");
+                if (complete && mainAt != std::string::npos)
+                {
+                    enhancedSource.insert(mainAt, R"(
+vec4 sbRadialGroup(int first, int last)
+{
+    vec2 base = i_i0.xy;
+    vec2 delta = i_i3.zw - base;
+    vec4 sum = vec4(0.0);
+    for (int k = first; k < last; ++k)
+        sum += texture(t2d_0, base + delta * (float(k + 1) / 31.0), fetchLodBias(0u));
+    return sum / float(last - first);
+}
+)");
+                    glsl = &enhancedSource;
+                }
+            }
             std::string log;
             auto spirv = CompileGlsl(*glsl, GLSLANG_STAGE_FRAGMENT, log, preamble);
+            if (spirv.empty() && glsl == &enhancedSource)
+            {
+                fprintf(stderr, "[enhanced] 32-tap variant failed; using original pixel shader\\n");
+                log.clear();
+                spirv = CompileGlsl(ps.info.glsl, GLSLANG_STAGE_FRAGMENT, log, preamble);
+            }
             if (spirv.empty() && ps.hash == gpu::bloom::kShotCombinePs && (bloomMask & 16u))
             {
                 fprintf(stderr, "[enhanced] DOF variant failed; using original pixel shader\n");
