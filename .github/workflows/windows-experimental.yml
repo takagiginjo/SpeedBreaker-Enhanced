@@ -1,6 +1,11 @@
 name: Enhanced - Windows experimental build
 on:
   workflow_dispatch:
+    inputs:
+      export_private:
+        description: Export authorized personal testing executable (private repository only)
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -176,7 +181,26 @@ jobs:
           $exe = Get-ChildItem build/windows -Recurse -Filter SpeedBreaker.exe | Select-Object -First 1
           if (!$exe) { throw 'SpeedBreaker.exe missing' }
           Write-Host "PASS: linked executable ($($exe.Length) bytes)"
+      - name: Stage private test executable
+        if: inputs.export_private && github.event.repository.private == true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Get-ChildItem build/windows -Recurse -Filter SpeedBreaker.exe | Select-Object -First 1
+          if (!$exe) { throw 'Executable missing' }
+          New-Item -ItemType Directory -Force private-test | Out-Null
+          Copy-Item $exe.FullName private-test/SpeedBreaker.exe
+          Copy-Item COPYING private-test/
+          Get-FileHash private-test/SpeedBreaker.exe -Algorithm SHA256 | Format-List | Out-File private-test/SHA256.txt
+      - name: Upload private personal test artifact
+        if: inputs.export_private && github.event.repository.private == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpeedBreaker-Enhanced-v0.1-Experimental
+          path: private-test/
+          if-no-files-found: error
+          retention-days: 3
       - name: Remove temporary proprietary inputs and outputs
         if: always()
         shell: bash
-        run: rm -rf game/files ppc build/windows
+        run: rm -rf game/files ppc build/windows private-test
