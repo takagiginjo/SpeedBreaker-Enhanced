@@ -176,7 +176,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cmake -S . --preset windows-clang "-DCMAKE_PREFIX_PATH=$env:SB_DEPS" "-DFFMPEG_XMA=$env:SB_DEPS/ffmpeg-xma" "-DVulkan_INCLUDE_DIR=$env:SB_DEPS/include" "-DSB_BUILD_LABEL=Enhanced Experimental"
+          cmake -S . --preset windows-clang "-DCMAKE_PREFIX_PATH=$env:SB_DEPS" "-DFFMPEG_XMA=$env:SB_DEPS/ffmpeg-xma" "-DVulkan_INCLUDE_DIR=$env:SB_DEPS/include" "-DSB_BUILD_LABEL=Enhanced Experimental 02"
           cmake --build build/windows --target SpeedBreaker --parallel 2
           $exe = Get-ChildItem build/windows -Recurse -Filter SpeedBreaker.exe | Select-Object -First 1
           if (!$exe) { throw 'SpeedBreaker.exe missing' }
@@ -196,7 +196,7 @@ jobs:
         if: inputs.export_private && github.event.repository.private == true
         uses: actions/upload-artifact@v4
         with:
-          name: SpeedBreaker-Enhanced-v0.1-Experimental
+          name: SpeedBreaker-Enhanced-v0.2-Experimental
           path: private-test/
           if-no-files-found: error
           retention-days: 3
