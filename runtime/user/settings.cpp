@@ -372,6 +372,10 @@ namespace settings
               .table = "video", .key = "reflection_supersampling", .label = "Reflection Supersampling",
               .description = "Experimental cube rendering scale. 2x is original SpeedBreaker; 4x renders at 1024 per face before resolving to the original 256 texture. Requires supersample cube AA.",
               .env = "NFSMW_REFLECTION_SUPERSAMPLING", .defaultValue = 2, .min = 2, .max = 4, .step = 2, .unit = "x" },
+            { .id = Id::EnhancedBloom, .category = Category::Graphics, .type = Type::Bool, .apply = Apply::Restart,
+              .table = "video", .key = "enhanced_bloom", .label = "Enhanced Bloom",
+              .description = "Render the bloom chain at internal resolution scale with cubic filtering and whole-area sampling. Off retains upstream automatic quality. Restart required.",
+              .defaultValue = 0 },
             // Shadow Edges (gpu/shadow_auto.h ShadowEdgesSmooth): the receivers' PCF or the 360's tests, switched live.
             { .id = Id::ShadowEdges, .category = Category::Graphics, .type = Type::Enum, .apply = Apply::Live,
               .table = "video", .key = "shadow_edges", .label = "Shadow Edges",
