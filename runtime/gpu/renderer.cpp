@@ -2371,7 +2371,26 @@ namespace gpu::renderer
             {
                 vs.vertexCompiled = true;
                 std::string log;
-                auto spirv = CompileGlsl(vs.info.glsl, GLSLANG_STAGE_VERTEX, log);
+                std::string source = vs.info.glsl;
+                if (vs.hash == 0x3e592c3c1a30f675ull)
+                {
+                    const size_t at = source.find("    o_i0 = it[0];");
+                    if (at != std::string::npos)
+                        source.insert(at, R"(
+    if ((pc.flags & 32u) != 0u)
+    {
+        float strength = float((pc.flags >> 16u) & 511u) * 0.01;
+        vec2 base = it[0].xy;
+        it[0].zw = base + (it[0].zw - base) * strength;
+        for (int j = 1; j < 4; ++j)
+        {
+            it[j].xy = base + (it[j].xy - base) * strength;
+            it[j].zw = base + (it[j].zw - base) * strength;
+        }
+    }
+)");
+                }
+                auto spirv = CompileGlsl(source, GLSLANG_STAGE_VERTEX, log);
                 if (spirv.empty())
                     fprintf(stderr, "[renderer] vs_%016llx: GLSL compile failed:\n%s\n", (unsigned long long)vs.hash, log.c_str());
                 else
@@ -11163,6 +11182,16 @@ void main()
                 }
             key.pad |= bloomMask << 8;
         }
+        // Experimental DOF: reuse cubic reconstruction for the shot combine's
+        // separate half-resolution scene texture (slot 4), never its depth mask.
+        if (settings::GetBool(settings::Id::EnhancedDof) && !(key.pad & 0x1F) && color[0] &&
+            s_ps->hash == gpu::bloom::kShotCombinePs && (s_ps->info.texture2DMask & 16u))
+        {
+            xenos::xe_gpu_texture_fetch_t tf;
+            memcpy(&tf, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 4 * 6], sizeof(tf));
+            if (tf.mag_filter == xenos::TextureFilter::kLinear)
+                key.pad |= 16u << 8;
+        }
         // NFSMW_BLOOM=fill: the chain's first pass reads the scene through
         // the 4x4 box (the same bits: a shader is a combine or the first pass).
         if ((s_bloom & gpu::bloom::kFill) && !(key.pad & 0x1F) && color[0] && s_ps->hash == gpu::bloom::kDownsamplePs)
@@ -11739,6 +11768,13 @@ void main()
         pc.posScale[2] = 2.0f * ox / w - 1.0f;
         pc.posScale[3] = 2.0f * oy / h - 1.0f;
         pc.flags = 1u | (vte.vtx_w0_fmt ? 2u : 0u) | (vte.vtx_xy_fmt ? 4u : 0u) | (vte.vtx_z_fmt ? 8u : 0u);
+        if (s_vs->hash == 0x3e592c3c1a30f675ull && s_ps->hash == gpu::bloom::kCombinePs &&
+            (s_vs->info.interpolatorMask & 15u) == 15u)
+        {
+            const uint32_t strength = uint32_t(std::clamp(settings::GetInt(settings::Id::MotionBlurStrength), 0, 400));
+            if (strength != 100)
+                pc.flags |= 32u | (strength << 16);
+        }
         // Ultrawide (game/ultrawide): the 16:9 guest frame is stretched to the
         // screen and the front-end (HUD and menu) matrix is narrowed by s to
         // match. Full-screen front-end layers (fades to black, the dims behind
