@@ -1,6 +1,11 @@
 name: Enhanced - Toolchain bootstrap
 on:
   workflow_dispatch:
+    inputs:
+      recompile:
+        description: Recompile the USA executable from authorized private storage
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -25,3 +30,19 @@ jobs:
           test -x tools/extract-xiso/build/extract-xiso
           test -f tools/ffmpeg-xma/lib/libavcodec.a
           echo "Toolchain bootstrap successful"
+      - name: Recompile verified executable
+        if: inputs.recompile
+        env:
+          XEX_URL: ${{ secrets.SB_XEX_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$XEX_URL" || { echo "Configure SB_XEX_URL first"; exit 1; }
+          mkdir -p game/files
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' "$XEX_URL" -o game/files/default.xex
+          echo "aebdf3c14d1e4e4ed2c130d94bc1a0e97bd6d5bf39bdfdef33c3909c9cc4ba4c  game/files/default.xex" | sha256sum -c -
+          tools/XenonRecomp/build/XenonRecomp/XenonRecomp config/nfsmw.toml tools/XenonRecomp/XenonUtils/ppc_context.h
+          test -d ppc
+          echo "Recompilation completed"
+      - name: Remove temporary game inputs and generated code
+        if: always()
+        run: rm -rf game/files ppc
