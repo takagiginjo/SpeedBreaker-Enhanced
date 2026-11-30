@@ -1,0 +1,165 @@
+name: Enhanced - Windows experimental build
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dependencies:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Initialize Visual Studio x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: '14.44'
+      - name: Build static SDL3 and glslang
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          clang-cl --version
+          Write-Host "MSVC toolset: $env:VCToolsVersion"
+          $version = (clang-cl --version | Select-Object -First 1)
+          if ($version -notmatch 'version (\d+)' -or [int]$Matches[1] -lt 19) { throw 'clang-cl 19 or newer is required' }
+          cmake --version
+          ninja --version
+          $prefix = "$env:RUNNER_TEMP/sb-deps"
+          $src = "$env:RUNNER_TEMP/sb-src"
+          New-Item -ItemType Directory -Force $prefix,$src | Out-Null
+          function Build-Dependency($name,$url,$sha,$options) {
+            $archive = "$src/$name.tar.gz"
+            curl.exe -fL --retry 3 $url -o $archive
+            if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -ne $sha) { throw "Checksum mismatch: $name" }
+            $folder = "$src/$name"
+            New-Item -ItemType Directory -Force $folder | Out-Null
+            tar.exe -xf $archive -C $folder --strip-components=1
+            cmake -S $folder -B "$folder/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded "-DCMAKE_INSTALL_PREFIX=$prefix" "-DCMAKE_PREFIX_PATH=$prefix" -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF @options
+            cmake --build "$folder/build" --parallel 4
+            cmake --install "$folder/build"
+          }
+          Build-Dependency SDL3 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.16/SDL3-3.4.16.tar.gz' '7322236cd12090c3eb40b9728be4d49c76f66ad17d04369584d4ecad5cf77c68' @('-DSDL_SHARED=OFF','-DSDL_STATIC=ON','-DSDL_TEST_LIBRARY=OFF','-DSDL_TESTS=OFF','-DSDL_EXAMPLES=OFF')
+          Build-Dependency glslang 'https://github.com/KhronosGroup/glslang/archive/refs/tags/16.6.0.tar.gz' '9c09b901149c729df745057dafa815278aaa101b84d2b6e14f16a42de52f97f2' @('-DENABLE_OPT=OFF','-DENABLE_GLSLANG_BINARIES=OFF','-DGLSLANG_TESTS=OFF','-DENABLE_HLSL=OFF')
+          Build-Dependency Vulkan-Headers 'https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.357.0.tar.gz' 'e87dce08116151f6b6d7de6b6faf41498e87e6cf848ff16fa3bd5402190ad4a3' @()
+          Build-Dependency Vulkan-Loader 'https://github.com/KhronosGroup/Vulkan-Loader/archive/refs/tags/vulkan-sdk-1.4.357.0.tar.gz' '54f2537df22313768da0317dda2abdaaab7711b4081c48c869a79db343d0ae70' @('-DBUILD_TESTS=OFF')
+          "SB_DEPS=$prefix" >> $env:GITHUB_ENV
+      - name: Validate dependency libraries
+        shell: pwsh
+        run: |
+          Get-ChildItem "$env:SB_DEPS/lib" -Recurse -Filter *.lib | Select-Object -ExpandProperty Name
+          foreach ($pattern in @('*SDL3*.lib','*glslang*.lib','*vulkan*.lib')) {
+            if (!(Get-ChildItem "$env:SB_DEPS/lib" -Recurse -Filter $pattern)) { throw "Missing $pattern" }
+          }
+          Write-Host 'PASS: Windows graphics dependency bootstrap'
+      - name: Install MSYS2 build utilities
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          update: false
+          path-type: inherit
+          install: make diffutils patch nasm
+      - name: Build patched FFmpeg XMA static libraries
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          root="$PWD"
+          prefix="$(cygpath -u "$SB_DEPS")"
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          curl -fL --retry 3 https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz -o ffmpeg.tar.xz
+          echo '733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1  ffmpeg.tar.xz' | sha256sum -c -
+          tar -xf ffmpeg.tar.xz
+          cd ffmpeg-7.1.1
+          for p in "$root"/patches/ffmpeg/*.patch; do patch -p1 < "$p"; done
+          # MSYS link.exe must not shadow the Visual Studio linker.
+          export PATH="$(dirname "$(command -v cl.exe)"):$PATH"
+          command -v cl.exe
+          command -v link.exe
+          ./configure --toolchain=msvc --arch=x86_64 --target-os=win64 --disable-everything --disable-programs --disable-doc --disable-debug --disable-network --disable-autodetect --disable-avdevice --disable-avformat --disable-swscale --disable-swresample --disable-postproc --disable-avfilter --enable-decoder=xma1,xma2,wmapro --enable-static --disable-shared --extra-cflags=-MT --prefix="$prefix/ffmpeg-xma" || { tail -80 ffbuild/config.log; exit 1; }
+          make -j4
+          make install
+          cd "$prefix/ffmpeg-xma/lib"
+          for lib in avcodec avutil; do
+            if [ -f "$lib.lib" ]; then cp "$lib.lib" "lib$lib.a"; fi
+            test -s "lib$lib.a"
+          done
+          test -s "$prefix/ffmpeg-xma/include/libavcodec/avcodec.h"
+          echo "PASS: Patched Windows XMA libraries"
+      - name: Prepare pinned XenonRecomp source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tools
+          git clone --recursive https://github.com/hedge-dev/XenonRecomp.git tools/XenonRecomp
+          cd tools/XenonRecomp
+          git checkout ddd128bcca99fe8bfbb99bea583c972351fa6ace
+          git submodule update --init --recursive
+          git -c user.name="SpeedBreaker setup" -c user.email=setup@speedbreaker.invalid am ../../patches/xenonrecomp/*.patch
+      - name: Build native recompiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S tools/XenonRecomp -B tools/XenonRecomp/build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_CXX_FLAGS=/FIcstdlib
+          cmake --build tools/XenonRecomp/build --target XenonRecomp --parallel 4
+      - name: Install Drive authentication library
+        shell: bash
+        run: python -m pip install google-auth requests
+      - name: Download verified executable from private Drive
+        env:
+          GDRIVE_CREDENTIALS: ${{ secrets.GDRIVE_CREDENTIALS }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, json, hashlib
+          from pathlib import Path
+          from google.oauth2 import service_account
+          from google.auth.transport.requests import AuthorizedSession
+          try:
+              credentials = service_account.Credentials.from_service_account_info(json.loads(os.environ["GDRIVE_CREDENTIALS"]), scopes=["https://www.googleapis.com/auth/drive.readonly"])
+              session = AuthorizedSession(credentials)
+              folder = "1mkTjx4i0ddtVPl6BQOSv_r_3U-JsDlPF"
+              response = session.get("https://www.googleapis.com/drive/v3/files", params={"q":f"'{folder}' in parents and name = 'default.xex' and trashed = false","fields":"nextPageToken,files(id,size)","pageSize":100}, timeout=30)
+              response.raise_for_status()
+              result = response.json()
+              files = result.get("files", [])
+              if len(files) != 1 or result.get("nextPageToken"):
+                  raise ValueError("Expected exactly one executable")
+              response = session.get("https://www.googleapis.com/drive/v3/files/" + files[0]["id"], params={"alt":"media"}, timeout=60)
+              response.raise_for_status()
+              data = response.content
+              if hashlib.sha256(data).hexdigest() != "aebdf3c14d1e4e4ed2c130d94bc1a0e97bd6d5bf39bdfdef33c3909c9cc4ba4c":
+                  raise ValueError("Checksum mismatch")
+              path = Path("game/files/default.xex")
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_bytes(data)
+          except Exception:
+              raise SystemExit("FAIL: Private Drive retrieval or checksum verification failed")
+          print("PASS: Verified executable ready")
+          PY
+      - name: Generate game code locally on runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force ppc | Out-Null
+          $xr = Get-ChildItem tools/XenonRecomp/build -Recurse -Filter XenonRecomp.exe | Select-Object -First 1
+          if (!$xr) { throw 'Recompiler executable missing' }
+          & $xr.FullName config/nfsmw.toml tools/XenonRecomp/XenonUtils/ppc_context.h
+          if (!(Get-ChildItem ppc -Filter *.cpp)) { throw 'No generated C++ files' }
+      - name: Configure and link experimental executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S . --preset windows-clang "-DCMAKE_PREFIX_PATH=$env:SB_DEPS" "-DFFMPEG_XMA=$env:SB_DEPS/ffmpeg-xma" "-DVulkan_INCLUDE_DIR=$env:SB_DEPS/include" -DSB_BUILD_LABEL=Enhanced-Experimental
+          cmake --build build/windows --target SpeedBreaker --parallel 2
+          $exe = Get-ChildItem build/windows -Recurse -Filter SpeedBreaker.exe | Select-Object -First 1
+          if (!$exe) { throw 'SpeedBreaker.exe missing' }
+          Write-Host "PASS: linked executable ($($exe.Length) bytes)"
+      - name: Remove temporary proprietary inputs and outputs
+        if: always()
+        shell: bash
+        run: rm -rf game/files ppc build/windows
