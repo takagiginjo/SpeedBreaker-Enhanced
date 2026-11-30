@@ -14,7 +14,14 @@ jobs:
         with:
           arch: x64
           toolset: '14.44'
+      - name: Restore compiled dependencies
+        id: deps-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/sb-deps
+          key: sb-win2022-msvc1444-sdl3416-glslang166-vulkan14357-ffmpeg711-v1
       - name: Build static SDL3 and glslang
+        if: steps.deps-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -44,6 +51,9 @@ jobs:
           Build-Dependency Vulkan-Headers 'https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.357.0.tar.gz' 'e87dce08116151f6b6d7de6b6faf41498e87e6cf848ff16fa3bd5402190ad4a3' @()
           Build-Dependency Vulkan-Loader 'https://github.com/KhronosGroup/Vulkan-Loader/archive/refs/tags/vulkan-sdk-1.4.357.0.tar.gz' '54f2537df22313768da0317dda2abdaaab7711b4081c48c869a79db343d0ae70' @('-DBUILD_TESTS=OFF')
           "SB_DEPS=$prefix" >> $env:GITHUB_ENV
+      - name: Set dependency prefix
+        shell: pwsh
+        run: '"SB_DEPS=$env:RUNNER_TEMP/sb-deps" >> $env:GITHUB_ENV'
       - name: Validate dependency libraries
         shell: pwsh
         run: |
@@ -60,6 +70,7 @@ jobs:
           path-type: inherit
           install: make diffutils patch nasm
       - name: Build patched FFmpeg XMA static libraries
+        if: steps.deps-cache.outputs.cache-hit != 'true'
         shell: msys2 {0}
         run: |
           set -euo pipefail
@@ -87,6 +98,12 @@ jobs:
           done
           test -s "$prefix/ffmpeg-xma/include/libavcodec/avcodec.h"
           echo "PASS: Patched Windows XMA libraries"
+      - name: Save successful dependencies before game compilation
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/sb-deps
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
       - name: Prepare pinned XenonRecomp source
         shell: bash
         run: |
