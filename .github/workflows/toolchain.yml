@@ -1,0 +1,25 @@
+name: Enhanced - Toolchain bootstrap
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  toolchain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build make curl nasm pkg-config patch
+      - name: Build upstream toolchain
+        env:
+          LLVM: /usr/lib/llvm-18/bin
+        run: bash scripts/setup_tools.sh
+      - name: Verify recompiler
+        run: |
+          test -x tools/XenonRecomp/build/XenonRecomp/XenonRecomp
+          test -x tools/extract-xiso/build/extract-xiso
+          test -f tools/ffmpeg-xma/lib/libavcodec.a
+          echo "Toolchain bootstrap successful"
