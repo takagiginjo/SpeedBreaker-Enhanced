@@ -17,7 +17,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build make curl nasm pkg-config patch
+          sudo apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build make curl nasm pkg-config patch gdb
       - name: Restore shell script permissions
         run: find scripts -type f -name '*.sh' -exec chmod +x {} +
       - name: Build upstream toolchain
@@ -69,7 +69,13 @@ jobs:
         if: inputs.recompile
         run: |
           set -euo pipefail
-          tools/XenonRecomp/build/XenonRecomp/XenonRecomp config/nfsmw.toml tools/XenonRecomp/XenonUtils/ppc_context.h
+          ulimit -c 0
+          mkdir -p ppc
+          test -s config/switch_tables.toml
+          test -s tools/XenonRecomp/XenonUtils/ppc_context.h
+          cmake -S tools/XenonRecomp -B tools/XenonRecomp/build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build tools/XenonRecomp/build --target XenonRecomp
+          gdb --batch --return-child-result -ex 'set pagination off' -ex run -ex 'bt 20' --args tools/XenonRecomp/build/XenonRecomp/XenonRecomp config/nfsmw.toml tools/XenonRecomp/XenonUtils/ppc_context.h
           test -d ppc
           test -n "$(find ppc -type f -name '*.cpp' -print -quit)"
           echo "PASS: Recompilation completed"
