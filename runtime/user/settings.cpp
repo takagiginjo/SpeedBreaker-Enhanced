@@ -431,6 +431,10 @@ namespace settings
               .table = "input", .key = "vibration", .label = "Vibration",
               .description = "Controller rumble, and the knocks a steering wheel's force feedback passes on (Settings > Wheel).",
               .env = "NFSMW_VIBRATION", .defaultValue = 1 },
+            { .id = Id::VibrationStrength, .category = Category::Input, .type = Type::Int, .apply = Apply::Live,
+              .table = "input", .key = "vibration_strength", .label = "Vibration Strength",
+              .description = "Gamepad rumble intensity. 100% is original strength; 0% disables gamepad rumble. Wheel force feedback is separate.",
+              .env = "NFSMW_VIBRATION_STRENGTH", .defaultValue = 50, .min = 0, .max = 100, .step = 5, .unit = "%" },
             // Wheel (Settings > Wheel; hid/wheel_map.h and hid/wheel.cpp
             // read them). The page shows only while a wheel is connected.
             { .id = Id::Wheel, .category = Category::Wheel, .type = Type::Bool, .apply = Apply::Live,
