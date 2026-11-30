@@ -75,7 +75,7 @@ jobs:
           test -s tools/XenonRecomp/XenonUtils/ppc_context.h
           cmake -S tools/XenonRecomp -B tools/XenonRecomp/build -DCMAKE_BUILD_TYPE=RelWithDebInfo
           cmake --build tools/XenonRecomp/build --target XenonRecomp
-          gdb --batch --return-child-result -ex 'set pagination off' -ex run -ex 'bt 20' --args tools/XenonRecomp/build/XenonRecomp/XenonRecomp config/nfsmw.toml tools/XenonRecomp/XenonUtils/ppc_context.h
+          gdb --batch --return-child-result -ex 'set pagination off' -ex run -ex 'python if gdb.selected_inferior().pid: gdb.execute("bt 20")' --args tools/XenonRecomp/build/XenonRecomp/XenonRecomp config/nfsmw.toml tools/XenonRecomp/XenonUtils/ppc_context.h
           test -d ppc
           test -n "$(find ppc -type f -name '*.cpp' -print -quit)"
           echo "PASS: Recompilation completed"
