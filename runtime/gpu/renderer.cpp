@@ -2390,6 +2390,73 @@ namespace gpu::renderer
     }
 )");
                 }
+                if (VectorDebugEnabled())
+                {
+                    // Absolute VS reads have already been resolved to packed
+                    // slots (or original indices) by the translator.
+                    const std::string prefix = "u.c[pc.vsConstBase + ";
+                    size_t at = 0;
+                    while ((at = source.find(prefix, at)) != std::string::npos)
+                    {
+                        size_t end = source.find(']', at + prefix.size());
+                        if (end == std::string::npos) break;
+                        std::string index = source.substr(at + prefix.size(), end - at - prefix.size());
+                        std::string call = "sbHistoryRead(" + index + ")";
+                        source.replace(at, end - at + 1, call);
+                        at += call.size();
+                    }
+                    const size_t run = source.find("void runVertex(");
+                    const size_t main = source.find("void main()");
+                    if (run != std::string::npos && main != std::string::npos)
+                    {
+                        source.insert(run, R"(
+layout(location = 16) out vec2 sbVelocity;
+bool sbReplay = false;
+vec4 sbHistoryRead(uint i)
+{
+    if (!sbReplay) return u.c[pc.vsConstBase + i];
+    uint w = (pc.constRing >> 2u) + i * 4u;
+    return uintBitsToFloat(uvec4(g_ring[w], g_ring[w+1u], g_ring[w+2u], g_ring[w+3u]));
+}
+vec2 sbClipUv(vec4 p)
+{
+    if ((pc.flags & 2u) == 0u) p.w = 1.0 / p.w;
+    if ((pc.flags & 4u) != 0u) p.xy *= p.w;
+    if ((pc.flags & 1u) != 0u) p.xy = p.xy * pc.posScale.xy + pc.posScale.zw * p.w;
+    if (p.w <= 0.00001 || any(isnan(p)) || any(isinf(p))) return vec2(1e10);
+    return p.xy / p.w * 0.5;
+}
+)");
+                        const std::string loop = "    for (uint c = 0u; c < count; c++)";
+                        size_t loopAt = source.find(loop);
+                        if (loopAt != std::string::npos)
+                            source.insert(loopAt, R"(
+    vec4 sbPrevious = vec4(0.0);
+    bool sbValid = (pc.flags & 128u) != 0u && count == 1u && mode == 0u;
+    if (sbValid)
+    {
+        sbReplay = true;
+        runVertex(first);
+        sbPrevious = o_position;
+        sbReplay = false;
+    }
+)");
+                        const std::string out = "    gl_Position = pos;";
+                        size_t outAt = source.find(out);
+                        // o_position is the current raw clip position for the
+                        // single-vertex path. pos has already been converted.
+                        if (loopAt != std::string::npos && outAt != std::string::npos)
+                            source.insert(outAt, R"(
+    sbVelocity = vec2(0.0);
+    if (sbValid)
+    {
+        vec2 a = sbClipUv(o_position), b = sbClipUv(sbPrevious);
+        if (all(lessThan(abs(a), vec2(1e6))) && all(lessThan(abs(b), vec2(1e6))))
+            sbVelocity = clamp(a - b, vec2(-1.0), vec2(1.0));
+    }
+)");
+                    }
+                }
                 auto spirv = CompileGlsl(source, GLSLANG_STAGE_VERTEX, log);
                 if (spirv.empty() && source != vs.info.glsl)
                 {
@@ -2564,7 +2631,28 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                 }
             }
             std::string log;
+            std::string vectorSource;
+            if (VectorDebugEnabled())
+            {
+                vectorSource = *glsl;
+                const size_t entry = vectorSource.find("void main()");
+                const std::string output = "o_c0 = o_color[0];";
+                const size_t out = vectorSource.find(output);
+                if (entry != std::string::npos && out != std::string::npos)
+                {
+                    vectorSource.replace(out, output.size(), R"(
+    o_c0 = o_color[0];
+    if ((pc.flags & 128u) != 0u)
+        o_c0 = vec4(clamp(vec2(0.5) + sbVelocity * 12.0, 0.0, 1.0),
+                    clamp(length(sbVelocity) * 12.0, 0.0, 1.0), 1.0);
+)");
+                    vectorSource.insert(entry, "layout(location = 16) in vec2 sbVelocity;\n");
+                    glsl = &vectorSource;
+                }
+            }
             auto spirv = CompileGlsl(*glsl, GLSLANG_STAGE_FRAGMENT, log, preamble);
+            if (spirv.empty() && glsl == &vectorSource)
+                fprintf(stderr, "[vector-debug] fragment variant failed: %s\n", log.c_str());
             if (spirv.empty() && glsl == &enhancedSource)
             {
                 fprintf(stderr, "[enhanced] 32-tap variant failed; using original pixel shader\\n");
@@ -10505,6 +10593,24 @@ void main()
     // another address (dynamic vertex data: particles, text).
     namespace
     {
+        // Opt-in rigid geometry replay. CPU history is separate from the
+        // GPU ring, whose lifetime is only a command-buffer submission.
+        bool VectorDebugEnabled()
+        {
+            static const bool enabled = [] {
+                const char* v = std::getenv("NFSMW_VECTOR_DEBUG");
+                return v && v[0] == '1';
+            }();
+            return enabled;
+        }
+        struct VectorHistoryEntry
+        {
+            std::array<uint32_t, 1024> constants{};
+            bool duplicate = false;
+        };
+        std::unordered_map<uint64_t, VectorHistoryEntry> s_vectorPrev, s_vectorCur;
+        uint32_t s_vectorMatched = 0;
+
         struct HfrConst { uint16_t index; uint32_t v[4]; };
         struct HfrDraw { uint64_t key, vsc, psc, vb; bool rel; std::vector<HfrConst> vs; };
         // The first draw of the frame that reads VS c26 (the per-render toggle the study found): its shader and value.
@@ -11552,19 +11658,74 @@ void main()
         // were 9 KB an upload, ~2,500 uploads a frame into the BAR ring.
         const Shader* constLayoutVs = s_vs->info.constPacked ? s_vs : nullptr;
         const Shader* constLayoutPs = s_ps->info.constPacked ? s_ps : nullptr;
+        const VectorHistoryEntry* previousVector = nullptr;
+        uint32_t vectorRing = 0;
+        // Scope to opaque depth-writing scene geometry. No reflections,
+        // shadow maps, HUD, full-screen quads or relative constant shaders.
+        if (VectorDebugEnabled() && color[0] && depth && color[0]->base == 0 &&
+            color[0]->pitch == 1280 && depthControl.z_enable && depthControl.z_write_enable &&
+            count > 6 && ((pc.indexInfo >> 3) & 3u) == 0 &&
+            !s_vs->info.constRelative && !s_ps->info.constRelative)
+        {
+            auto mix = [](uint64_t h, uint64_t x) { return (h ^ x) * 1099511628211ull; };
+            uint64_t id = mix(mix(s_vs->hash, s_ps->hash), count);
+            id = mix(id, uint32_t(initiator.prim_type));
+            id = mix(id, src.base);
+            id = mix(id, s_regs[XE_GPU_REG_VGT_INDX_OFFSET]);
+            id = mix(id, s_regs[XE_GPU_REG_RB_DEPTH_INFO]);
+            bool hasVertex = false;
+            for (uint32_t q = 0; q < 3; ++q)
+                for (uint32_t bits = s_vs->info.vertexFetchConstants[q]; bits; bits &= bits - 1)
+                {
+                    const uint32_t fc = q * 32 + uint32_t(__builtin_ctz(bits));
+                    const uint32_t* v = &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + fc * 2];
+                    id = mix(mix(id, v[0]), v[1]);
+                    hasVertex = true;
+                }
+            for (uint32_t n = 0; n < 32; ++n)
+                if ((s_ps->info.texture2DMask | s_ps->info.texture3DMask | s_ps->info.textureCubeMask) & (1u << n))
+                    id = mix(id, s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6 + 1]);
+            if (hasVertex && s_vectorCur.size() < 8192)
+            {
+                auto [it, inserted] = s_vectorCur.try_emplace(id);
+                if (!inserted) it->second.duplicate = true;
+                else
+                {
+                    auto& dst = it->second.constants;
+                    if (!constLayoutVs) memcpy(dst.data(), &s_regs[0x4000], 4096);
+                    else
+                    {
+                        uint32_t slot = 0;
+                        for (uint32_t q = 0; q < 4; ++q)
+                            for (uint64_t bits = s_vs->info.constUsed[q]; bits; bits &= bits - 1, ++slot)
+                                memcpy(dst.data() + slot * 4, &s_regs[0x4000 + (q * 64 + uint32_t(__builtin_ctzll(bits))) * 4], 16);
+                    }
+                    auto old = s_vectorPrev.find(id);
+                    if (old != s_vectorPrev.end() && !old->second.duplicate)
+                        previousVector = &old->second;
+                }
+            }
+        }
         while (true)
         {
             bool uploadConstants = g_constantsDirty.load(std::memory_order_relaxed) ||
                 s_lastConstantsSubmission != s_submissionCounter || !s_recording ||
                 constLayoutVs != s_lastConstLayoutVs || constLayoutPs != s_lastConstLayoutPs;
             VkDeviceSize need = (uploadConstants ? kConstantsSize : 0) + (useIndices ? 256 + indexBytes : 0) +
-                (copyCount ? 256 + copyBytes : 0);
+                (copyCount ? 256 + copyBytes : 0) + (previousVector ? 4096 : 0);
             if (need == 0)
                 break;
             uint64_t before = s_submissionCounter;
             VkDeviceSize at = RingAllocate(need);
             if (!uploadConstants && s_submissionCounter != before)
                 continue;  // submitted meanwhile: the cached constants are gone
+            if (previousVector)
+            {
+                vectorRing = uint32_t(at);
+                memcpy(s_ringHost + at, previousVector->constants.data(), 4096);
+                at += 4096;
+                ++s_vectorMatched;
+            }
             if (uploadConstants)
             {
                 g_constantsDirty.store(false, std::memory_order_relaxed);
@@ -11885,6 +12046,7 @@ void main()
         pc.posScale[2] = 2.0f * ox / w - 1.0f;
         pc.posScale[3] = 2.0f * oy / h - 1.0f;
         pc.flags = 1u | (vte.vtx_w0_fmt ? 2u : 0u) | (vte.vtx_xy_fmt ? 4u : 0u) | (vte.vtx_z_fmt ? 8u : 0u);
+        if (previousVector) pc.flags |= 128u;
         if (s_ps->hash == gpu::bloom::kShotCombinePs && settings::GetBool(settings::Id::EnhancedDof))
             pc.flags |= 64u;
         if (s_vs->hash == 0x3e592c3c1a30f675ull &&
@@ -12845,6 +13007,8 @@ void main()
         // set binds from the ring's start: the whole ring offset (constRel).
         if (s_vs->info.constRelative || s_ps->info.constRelative)
             pc.constRing = uint32_t(constantsOffset);
+        else if (previousVector)
+            pc.constRing = vectorRing;
 #ifdef _WIN32
         // The constants' slot's set and their offset in it (see s_slotSet0).
         // `bound` keeps the whole ring offset, which names both, so a skip
@@ -13574,6 +13738,15 @@ void main()
     void OnSwap(uint64_t frame)
     {
         HfrDrawMatchSwap(frame);  // DIAG (v0.1.5 HFR scoping)
+        if (VectorDebugEnabled())
+        {
+            if (frame % 120 == 0)
+                fprintf(stderr, "[vector-debug] frame %llu replayed %u, tracked %zu\n",
+                    (unsigned long long)frame, s_vectorMatched, s_vectorCur.size());
+            s_vectorPrev.swap(s_vectorCur);
+            s_vectorCur.clear();
+            s_vectorMatched = 0;
+        }
         ShadowAbOnSwap();
         if (s_vk)
             ApplyLiveSettings();
