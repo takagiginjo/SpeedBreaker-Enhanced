@@ -10684,6 +10684,42 @@ void main()
                         }
                     }
                 }
+                if (std::getenv("NFSMW_VECTOR_HISTORY"))
+                {
+                    uint32_t accepted = 0, ambiguous = 0, matrixCandidates = 0, changed = 0;
+                    for (const auto& [key, list] : now)
+                    {
+                        auto it = before.find(key);
+                        if (it == before.end()) continue;
+                        if (list.size() != 1 || it->second.size() != 1)
+                        {
+                            ambiguous += uint32_t(list.size());
+                            continue;
+                        }
+                        const HfrDraw& a = *it->second.front();
+                        const HfrDraw& b = *list.front();
+                        if (!b.vb || a.vb != b.vb || a.rel || b.rel) continue;
+                        ++accepted;
+                        if (a.vs.size() < 4 || b.vs.size() < 4) continue;
+                        bool valid = true;
+                        bool differs = false;
+                        for (uint32_t i = 0; i < 4; ++i)
+                        {
+                            if (a.vs[i].index != i || b.vs[i].index != i) { valid = false; break; }
+                            for (uint32_t k = 0; k < 4; ++k)
+                            {
+                                float x, y;
+                                memcpy(&x, &a.vs[i].v[k], 4);
+                                memcpy(&y, &b.vs[i].v[k], 4);
+                                if (!std::isfinite(x) || !std::isfinite(y)) valid = false;
+                                differs |= x != y;
+                            }
+                        }
+                        if (valid) { ++matrixCandidates; if (differs) ++changed; }
+                    }
+                    fprintf(stderr, "[vector-history] frame %llu accepted %u ambiguous %u c0-c3 candidates %u changed %u\\n",
+                        (unsigned long long)frame, accepted, ambiguous, matrixCandidates, changed);
+                }
                 // Which VS constants changed between matched draws, and by how much (largest |difference|).
                 {
                     std::map<uint16_t, std::pair<uint32_t, uint32_t>> seenChanged;  // index -> (draws reading it, changed)
@@ -12690,6 +12726,14 @@ void main()
                         c.v[k] = s_regs[0x4000 + i * 4 + k];
                     vsConsts.push_back(c);
                 }
+            // Enhanced vector history: opt-in strict geometry identity.
+            // Keep the original diagnostic available for comparison.
+            static const bool strictHistory = std::getenv("NFSMW_VECTOR_HISTORY") != nullptr;
+            if (strictHistory)
+            {
+                key = mix(key, vb);
+                key = mix(key, s_regs[XE_GPU_REG_VGT_INDX_OFFSET]);
+            }
             HfrDrawMatchRecord(key, constHash(s_vs, 0x4000), constHash(s_ps, 0x4400), vb, s_vs->info.constRelative, std::move(vsConsts));
         }
         pc.vsConstBase = 0;
