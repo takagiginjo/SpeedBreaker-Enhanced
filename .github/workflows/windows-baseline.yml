@@ -5,7 +5,7 @@ permissions:
   contents: read
 jobs:
   dependencies:
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -13,12 +13,16 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+          toolset: '14.44'
       - name: Build static SDL3 and glslang
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           clang-cl --version
+          Write-Host "MSVC toolset: $env:VCToolsVersion"
+          $version = (clang-cl --version | Select-Object -First 1)
+          if ($version -notmatch 'version (\d+)' -or [int]$Matches[1] -lt 19) { throw 'clang-cl 19 or newer is required' }
           cmake --version
           ninja --version
           $prefix = "$env:RUNNER_TEMP/sb-deps"
