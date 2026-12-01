@@ -189,6 +189,7 @@ namespace settings
             { 0, "original", "Original" },
             { 1, "vector", "Vector" },
             { 2, "off", "Off" },
+            { 3, "hybrid", "Hybrid (Experimental)" },
         };
 
         constexpr EnumEntry kShadowEdgesEntries[] = {
@@ -384,7 +385,7 @@ namespace settings
               .env = "NFSMW_ENHANCED_BLOOM", .defaultValue = 0 },
             { .id = Id::MotionBlurType, .category = Category::Graphics, .type = Type::Enum, .apply = Apply::Live,
               .table = "video", .key = "motion_blur_type", .label = "Motion Blur Type",
-              .description = "Original radial blur, experimental vector blur, or off. Changes live.",
+              .description = "Original radial blur, vector blur, off, or experimental radial plus residual velocity blur. Changes live.",
               .env = "NFSMW_MOTION_BLUR_TYPE", .defaultValue = 0, .entries = kMotionBlurTypes },
             { .id = Id::ExperimentalAo, .category = Category::Graphics, .type = Type::Bool, .apply = Apply::Live,
               .table = "video", .key = "experimental_ao", .label = "Experimental AO",
