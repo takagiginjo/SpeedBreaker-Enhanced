@@ -185,6 +185,12 @@ namespace settings
             { 4, "2x", "2x (3200x3200)" },
         };
 
+        constexpr EnumEntry kMotionBlurTypes[] = {
+            { 0, "original", "Original" },
+            { 1, "vector", "Vector" },
+            { 2, "off", "Off" },
+        };
+
         constexpr EnumEntry kShadowEdgesEntries[] = {
             { int32_t(ShadowEdgesMode::Auto), "auto", "Auto" },
             { int32_t(ShadowEdgesMode::Smooth), "smooth", "Smooth" },
@@ -376,6 +382,14 @@ namespace settings
               .table = "video", .key = "enhanced_bloom", .label = "Enhanced Bloom",
               .description = "Render the bloom chain at internal resolution scale with cubic filtering and whole-area sampling. Off retains upstream automatic quality. Restart required.",
               .env = "NFSMW_ENHANCED_BLOOM", .defaultValue = 0 },
+            { .id = Id::MotionBlurType, .category = Category::Graphics, .type = Type::Enum, .apply = Apply::Live,
+              .table = "video", .key = "motion_blur_type", .label = "Motion Blur Type",
+              .description = "Original radial blur, experimental vector blur, or off. Changes live.",
+              .env = "NFSMW_MOTION_BLUR_TYPE", .defaultValue = 0, .entries = kMotionBlurTypes },
+            { .id = Id::ExperimentalAo, .category = Category::Graphics, .type = Type::Bool, .apply = Apply::Live,
+              .table = "video", .key = "experimental_ao", .label = "Experimental AO",
+              .description = "Experimental depth-neighbour contact shading.",
+              .env = "NFSMW_EXPERIMENTAL_AO", .defaultValue = 0 },
             { .id = Id::MotionBlurStrength, .category = Category::Graphics, .type = Type::Int, .apply = Apply::Live,
               .table = "video", .key = "motion_blur_strength", .label = "Motion Blur Strength",
               .description = "Experimental radial blur UV scaling. 100% is original; other values may affect the composite.",
