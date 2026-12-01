@@ -2759,15 +2759,29 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
         if (center < 65535u)
         {
             vec2 stepUV = 1.0 / vec2(imageSize(sbVelocityImage));
+            // Estimate local planar depth gradient using the less discontinuous
+            // one-sided derivative on each axis. Invalid neighbours are ignored.
+            vec2 slope = vec2(0.0);
+            for (int axis = 0; axis < 2; ++axis)
+            {
+                vec2 e = axis == 0 ? vec2(stepUV.x, 0.0) : vec2(0.0, stepUV.y);
+                uint lo = sbVelocityAt(uv - e) >> 16u;
+                uint hi = sbVelocityAt(uv + e) >> 16u;
+                float dl = lo < 65535u ? float(center) - float(lo) : 65535.0;
+                float dh = hi < 65535u ? float(hi) - float(center) : 65535.0;
+                float g = abs(dl) < abs(dh) ? dl : dh;
+                slope[axis] = abs(g) < 512.0 ? g : 0.0;
+            }
             float occ = 0.0;
             for (int j = 0; j < 16; ++j)
             {
                 float a = float(j & 7) * 0.7853981634 + (j >= 8 ? 0.3926990817 : 0.0);
                 float radius = j < 8 ? 3.0 : 8.0;
-                uint z = sbVelocityAt(uv + vec2(cos(a), sin(a)) * stepUV * radius) >> 16u;
+                vec2 offset = vec2(cos(a), sin(a)) * radius;
+                uint z = sbVelocityAt(uv + offset * stepUV) >> 16u;
                 if (z < 65535u)
                 {
-                    float d = float(center) - float(z);
+                    float d = float(center) + dot(slope, offset) - float(z);
                     occ += smoothstep(24.0, 160.0, d) * (1.0 - smoothstep(512.0, 2048.0, d));
                 }
             }
@@ -12311,6 +12325,24 @@ void main()
             (s_ps->hash == gpu::bloom::kCombinePs || s_ps->hash == gpu::bloom::kShotCombinePs) &&
             (s_vs->info.interpolatorMask & 15u) == 15u;
         const bool hybridCompose = vectorCompose && color[0] && color[0]->width == s_vectorWidth;
+        // Opt-in ordered scene draw trace; no changes to blend state or pass order.
+        if (std::getenv("NFSMW_AO_TRACE") && s_frame % 120 == 0 && color[0] &&
+            (color[0]->base == 0 || radialCompose || hybridCompose))
+        {
+            static uint64_t traceFrame = ~uint64_t(0);
+            static uint32_t traceDraw = 0;
+            if (traceFrame != s_frame) { traceFrame = s_frame; traceDraw = 0; }
+            if (FILE* f = fopen("AOTrace.log", "a"))
+            {
+                fprintf(f, "frame=%llu draw=%u vs=%016llx ps=%016llx target=%u pitch=%u width=%u depth=%d ztest=%d zwrite=%d blend=%08x mask=%x count=%u capture=%d compose=%d\\n",
+                    (unsigned long long)s_frame, traceDraw++, (unsigned long long)s_vs->hash,
+                    (unsigned long long)s_ps->hash, unsigned(color[0]->base), unsigned(color[0]->pitch),
+                    unsigned(color[0]->width), int(depth != nullptr), int(depthControl.z_enable),
+                    int(depthControl.z_write_enable), unsigned(key.blend[0]), unsigned(key.colorMask),
+                    unsigned(count), int(vectorGeometry), int(radialCompose || hybridCompose));
+                fclose(f);
+            }
+        }
         const int blurMode = settings::GetInt(settings::Id::MotionBlurType);
         const char* diagnosticView = std::getenv("NFSMW_VECTOR_VIEW");
         const bool diagnostic = diagnosticView && (diagnosticView[0] == '1' || diagnosticView[0] == '2');
