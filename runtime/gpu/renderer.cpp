@@ -2654,6 +2654,38 @@ vec4 sbRadialGroup(int first, int last)
         return texture(t2d_0, i_i0.xy, fetchLodBias(0u));
     vec2 base = i_i0.xy;
     vec2 delta = i_i3.zw - base;
+#ifdef SB_VECTOR_HYBRID
+    // Experimental residual motion: the radial footprint is only a proxy
+    // for camera motion, not a recovered camera transform.
+    if ((pc.flags & 32768u) != 0u)
+    {
+        uint packed = sbVelocityAt(base);
+        if ((packed & 65535u) != 65535u && (packed >> 16u) < 65535u)
+        {
+            vec2 v = (vec2(float(packed & 255u), float((packed >> 8u) & 255u)) - 127.0) / 127.0 * 0.125;
+            float radialScale = max(float((pc.flags >> 16u) & 1023u) * 0.01, 0.01);
+            vec2 cameraProxy = -delta / radialScale;
+            vec2 residual = v - cameraProxy;
+            // Suppress small differences and cap the extra displacement.
+            float confidence = smoothstep(0.004, 0.012, length(residual));
+            vec2 extra = residual * (0.5 * confidence);
+            extra *= min(1.0, 0.025 / max(length(extra), 0.00001));
+            vec4 hybridSum = vec4(0.0);
+            for (int k = first; k < last; ++k)
+            {
+                float t = float(k + 1) / 31.0;
+                vec2 originalTap = base + delta * t;
+                vec2 objectTap = clamp(originalTap - extra * t, vec2(0.0), vec2(1.0));
+                uint q = sbVelocityAt(objectTap);
+                float dz = abs(float(q >> 16u) - float(packed >> 16u));
+                float w = (q & 65535u) != 65535u ? 1.0 - smoothstep(128.0, 512.0, dz) : 0.0;
+                hybridSum += mix(texture(t2d_0, originalTap, fetchLodBias(0u)),
+                                 texture(t2d_0, objectTap, fetchLodBias(0u)), w * confidence);
+            }
+            return hybridSum / float(last - first);
+        }
+    }
+#endif
     vec4 sum = vec4(0.0);
     for (int k = first; k < last; ++k)
         sum += texture(t2d_0, base + delta * (float(k + 1) / 31.0), fetchLodBias(0u));
@@ -12279,6 +12311,7 @@ void main()
             if (hybridCompose)
             {
                 if (vectorOnly) pc.flags |= 512u;
+                if (blurMode == 3 && radialCompose && !diagnostic) pc.flags |= 32768u;
                 static const char* view = std::getenv("NFSMW_VECTOR_VIEW");
                 if (view && view[0] == '1') pc.flags |= 2048u;
                 if (view && view[0] == '2') pc.flags |= 4096u;
