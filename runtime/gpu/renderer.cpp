@@ -2709,7 +2709,8 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
     o_c0 = o_color[0];
     #ifdef SB_VECTOR_COMPOSE_DEBUG
     // Independent residual blur, after the original radial combine.
-    if ((pc.flags & 32768u) != 0u)
+    float sbShutter = float((pc.flags >> 26u) & 7u) * 0.5;
+    if ((pc.flags & 32768u) != 0u && sbShutter > 0.0)
     {
         vec2 uv = i_i0.xy;
         uint packed = sbVelocityAt(uv);
@@ -2727,8 +2728,8 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                              * smoothstep(0.0015, 0.006, length(residual));
             if (confidence > 0.0)
             {
-                vec2 extra = residual * 0.75;
-                extra *= min(1.0, min(0.035, rawSpeed * 0.75) / max(length(extra), 0.00001));
+                vec2 extra = residual * sbShutter;
+                extra *= min(1.0, min(min(0.075, 0.05 * sbShutter), rawSpeed * sbShutter) / max(length(extra), 0.00001));
                 vec4 centerColor = texture(t2d_0, uv, fetchLodBias(0u));
                 vec3 sum = centerColor.rgb;
                 float weight = 1.0;
@@ -2770,9 +2771,12 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                     occ += smoothstep(24.0, 160.0, d) * (1.0 - smoothstep(512.0, 2048.0, d));
                 }
             }
-            o_c0.rgb *= 1.0 - 0.40 * occ / 16.0;
+            float ao = clamp(0.40 * occ / 16.0 * float((pc.flags >> 29u) & 7u) * 0.5, 0.0, 0.95);
+            if ((pc.flags & 16u) != 0u) o_c0 = vec4(vec3(1.0 - ao), 1.0);
+            else o_c0.rgb *= 1.0 - ao;
         }
     }
+    if ((pc.flags & 16u) != 0u && (sbVelocityAt(i_i0.xy) >> 16u) == 65535u) o_c0 = vec4(1,0,1,1);
     if ((pc.flags & 512u) != 0u && (pc.flags & 6144u) != 0u)
     {
         uint q = sbVelocityAt(i_i0.xy);
@@ -12327,7 +12331,11 @@ void main()
                 if (view && view[0] == '1') pc.flags |= 2048u;
                 if (view && view[0] == '2') pc.flags |= 4096u;
                 if (std::getenv("NFSMW_VECTOR_AMPLIFY")) pc.flags |= 8192u;
-                if (settings::GetBool(settings::Id::ExperimentalAo)) pc.flags |= 16384u;
+                const bool aoView = settings::GetBool(settings::Id::AoView) && !diagnostic;
+                if (settings::GetBool(settings::Id::ExperimentalAo) || aoView) pc.flags |= 16384u;
+                if (aoView) pc.flags |= 16u;
+                pc.flags |= uint32_t(std::clamp(settings::GetInt(settings::Id::ObjectShutter), 0, 200) / 50) << 26;
+                pc.flags |= uint32_t(std::clamp(settings::GetInt(settings::Id::AoIntensity), 0, 200) / 50) << 29;
             }
             if (std::getenv("NFSMW_VECTOR_LOG") && s_frame % 120 == 0)
             {
