@@ -2750,7 +2750,8 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
             }
         }
     }
-    // Experimental depth-neighbour occlusion, not the original game AO.
+    // Depth-neighbour AO. Bright/low-contrast particle-like pixels receive
+    // less occlusion; this is a conservative composite heuristic, not a particle mask.
     if ((pc.flags & 16384u) != 0u && (pc.flags & 6144u) == 0u)
     {
         vec2 uv = i_i0.xy;
@@ -2758,19 +2759,26 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
         if (center < 65535u)
         {
             vec2 stepUV = 1.0 / vec2(imageSize(sbVelocityImage));
-            float occ = 0.0;
-            for (int j = 0; j < 16; ++j)
+            float occ = 0.0, valid = 0.0;
+            for (int j = 0; j < 24; ++j)
             {
-                float a = float(j & 7) * 0.7853981634 + (j >= 8 ? 0.3926990817 : 0.0);
-                float radius = j < 8 ? 3.0 : 8.0;
+                int ring = j / 8;
+                float a = (float(j & 7) + 0.5 * float(ring & 1)) * 0.7853981634;
+                float radius = ring == 0 ? 2.0 : (ring == 1 ? 5.0 : 10.0);
                 uint z = sbVelocityAt(uv + vec2(cos(a), sin(a)) * stepUV * radius) >> 16u;
                 if (z < 65535u)
                 {
                     float d = float(center) - float(z);
-                    occ += smoothstep(24.0, 160.0, d) * (1.0 - smoothstep(512.0, 2048.0, d));
+                    float w = 1.0 / (1.0 + float(ring) * 0.5);
+                    occ += w * smoothstep(24.0, 160.0, d) * (1.0 - smoothstep(384.0, 1536.0, d));
+                    valid += w;
                 }
             }
-            o_c0.rgb *= 1.0 - 0.40 * occ / 16.0;
+            vec3 c = o_c0.rgb;
+            float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+            float chroma = max(c.r, max(c.g,c.b)) - min(c.r,min(c.g,c.b));
+            float veil = smoothstep(0.35, 0.75, lum) * (1.0 - smoothstep(0.04, 0.20, chroma));
+            o_c0.rgb *= 1.0 - 0.35 * occ / max(valid, 12.0) * (1.0 - 0.85 * veil);
         }
     }
     if ((pc.flags & 512u) != 0u && (pc.flags & 6144u) != 0u)
@@ -3493,7 +3501,7 @@ uint sbVelocityAt(vec2 uv)
             if (settings::GetBool(settings::Id::EnhancedBloom))
             {
                 s_bloomAuto = false;
-                s_bloom = gpu::bloom::kFill | gpu::bloom::kScale | gpu::bloom::kFilter;
+                s_bloom = gpu::bloom::kFill | gpu::bloom::kScale | gpu::bloom::kFilter | gpu::bloom::kSceneHost;
             }
             // NFSMW_BLOOM (gpu/bloom.h, GitHub #106; unset: auto).
             if (const char* v = std::getenv("NFSMW_BLOOM"))
