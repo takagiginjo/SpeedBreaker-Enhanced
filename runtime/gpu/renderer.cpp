@@ -2787,7 +2787,15 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
             }
             float ao = clamp(0.40 * occ / 16.0 * float((pc.flags >> 29u) & 7u) * 0.5, 0.0, 0.95);
             if ((pc.flags & 16u) != 0u) o_c0 = vec4(vec3(1.0 - ao), 1.0);
-            else o_c0.rgb *= 1.0 - ao;
+            else
+            {
+                ivec2 n = imageSize(sbCoverageImage);
+                uint c = imageLoad(sbCoverageImage, clamp(ivec2(uv * vec2(n)), ivec2(0), n - 1)).r;
+                // Reject coverage hidden by later opaque geometry.
+                float coverage = (c != 0xffffffffu && (c >> 16u) <= center + 2u)
+                    ? 1.0 - float(c & 65535u) / 65535.0 : 0.0;
+                o_c0.rgb *= 1.0 - ao * (1.0 - coverage);
+            }
         }
     }
     if ((pc.flags & 16u) != 0u && (sbVelocityAt(i_i0.xy) >> 16u) == 65535u) o_c0 = vec4(1,0,1,1);
@@ -2800,6 +2808,21 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
             o_c0 = valid ? vec4(0.5 + clamp(v * 8.0, -0.5, 0.5), 0.5, 1.0) : vec4(1,0,1,1);
         else
             o_c0 = valid ? vec4(0,1,0,1) : vec4(1,0,0,1);
+    }
+    #else
+    // Nearest alpha-blended fragment, depth packed with inverse coverage.
+    if ((pc.flags & 16u) != 0u)
+    {
+        ivec2 p = ivec2(gl_FragCoord.xy);
+        if (all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, imageSize(sbCoverageImage))))
+        {
+            float alpha = clamp(o_c0.a, 0.0, 1.0);
+            if (alpha > 0.01)
+            {
+                uint z = uint(clamp(gl_FragCoord.z, 0.0, 1.0) * 65534.0);
+                imageAtomicMin(sbCoverageImage, p, (z << 16u) | uint(round((1.0 - alpha) * 65535.0)));
+            }
+        }
     }
     #endif
     if ((pc.flags & 256u) != 0u)
@@ -2824,6 +2847,7 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                         vectorSource.insert(decl, R"(
 #define SB_VECTOR_HYBRID
 layout(set = 1, binding = 126, r32ui) uniform uimage2D sbVelocityImage;
+layout(set = 1, binding = 125, r32ui) uniform uimage2D sbCoverageImage;
 layout(location = 16) in vec2 sbVelocity;
 uint sbVelocityAt(vec2 uv)
 {
@@ -2969,7 +2993,10 @@ uint sbVelocityAt(vec2 uv)
                         bindings.push_back({ d * 32 + n, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stages, nullptr });
                 }
             if (VectorHybridEnabled())
+            {
+                bindings.push_back({ 125, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr });
                 bindings.push_back({ 126, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr });
+            }
             if (uiMask)
                 bindings.push_back({ 127, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr });
             VkDescriptorSetLayoutCreateInfo dslci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
@@ -10815,6 +10842,8 @@ void main()
         std::unordered_map<uint64_t, VectorHistoryEntry> s_vectorPrev, s_vectorCur;
         uint32_t s_vectorMatched = 0;
         Image s_vectorImage;
+        Image s_coverageImage;
+        std::map<std::pair<uint32_t, uint32_t>, Image> s_coverageImages;
         std::map<std::pair<uint32_t, uint32_t>, Image> s_vectorImages;
         uint32_t s_vectorWidth = 0, s_vectorHeight = 0;
         uint64_t s_vectorImageFrame = ~uint64_t(0);
@@ -10844,6 +10873,15 @@ void main()
                         ToGeneral(image.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
                     }
                     s_vectorImage = image;
+                    auto& coverage = s_coverageImages[{width, height}];
+                    if (!coverage.view)
+                    {
+                        coverage = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, {width, height, 1}, 1,
+                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
+                        ToGeneral(coverage.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+                    }
+                    s_coverageImage = coverage;
                     s_vectorWidth = width;
                     s_vectorHeight = height;
                     s_vectorPrev.clear();
@@ -10855,6 +10893,7 @@ void main()
                 clear.uint32[0] = 0xFFFFFFFFu;
                 VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 vkCmdClearColorImage(s_cmd, s_vectorImage.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
+                vkCmdClearColorImage(s_cmd, s_coverageImage.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
                 FullBarrier();
                 s_vectorImageFrame = s_frame;
                 s_vectorImageWritten = false;
@@ -12343,6 +12382,15 @@ void main()
                 fclose(f);
             }
         }
+        if (VectorHybridEnabled() && !vectorCompose && color[0] && depth &&
+            color[0]->base == 0 && color[0]->pitch == 1280 && color[0]->width == s_vectorWidth &&
+            hostSamples == 1 && depthControl.z_enable && !depthControl.z_write_enable &&
+            (key.colorMask & 7u) && (key.blend[0] & 0x1FFF1FFFu) == 0x07060706u &&
+            settings::GetBool(settings::Id::ExperimentalAo))
+        {
+            pc.flags |= 16u;
+            s_vectorImageReadable = false;
+        }
         const int blurMode = settings::GetInt(settings::Id::MotionBlurType);
         const char* diagnosticView = std::getenv("NFSMW_VECTOR_VIEW");
         const bool diagnostic = diagnosticView && (diagnosticView[0] == '1' || diagnosticView[0] == '2');
@@ -13298,7 +13346,7 @@ void main()
             uint32_t setOffset = ~0u;
             VkPipelineLayout textureLayout = VK_NULL_HANDLE;
             uint32_t textureCount = ~0u;
-            VkDescriptorImageInfo textures[98];
+            VkDescriptorImageInfo textures[99];
             DrawConstants pc{};
         };
         static_assert(sizeof(BoundState) <= 4096, "BoundState must fit the one page it is aligned to");
@@ -13395,7 +13443,7 @@ void main()
         }
 #endif
 
-        VkWriteDescriptorSet writes[98];
+        VkWriteDescriptorSet writes[99];
         uint32_t writeCount = 0;
         for (uint32_t d = 0; d < 3; d++)
             for (uint32_t n = 0; n < 32; n++)
@@ -13410,6 +13458,7 @@ void main()
                 wds.pImageInfo = &textureInfos[d * 32 + n];
             }
         VkDescriptorImageInfo vectorInfo{VK_NULL_HANDLE, s_vectorImage.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo coverageInfo{VK_NULL_HANDLE, s_coverageImage.view, VK_IMAGE_LAYOUT_GENERAL};
         if (VectorHybridEnabled())
         {
             VkWriteDescriptorSet& wds = writes[writeCount++];
@@ -13418,6 +13467,12 @@ void main()
             wds.descriptorCount = 1;
             wds.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             wds.pImageInfo = &vectorInfo;
+            VkWriteDescriptorSet& coverage = writes[writeCount++];
+            coverage = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+            coverage.dstBinding = 125;
+            coverage.descriptorCount = 1;
+            coverage.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            coverage.pImageInfo = &coverageInfo;
         }
         if (uiMaskInfo.imageView)
         {
