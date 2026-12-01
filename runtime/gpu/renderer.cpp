@@ -2604,6 +2604,7 @@ vec4 sbRadialGroup(int first, int last)
             vec2 v = vec2(float(packed & 255u), float((packed >> 8u) & 255u));
             v = (v - 127.0) / 127.0 * 0.125;
             float strength = float((pc.flags >> 16u) & 1023u) * 0.005;
+            if ((pc.flags & 8192u) != 0u) strength *= 8.0;
             vec4 sum = vec4(0.0);
             float weight = 0.0;
             for (int k = first; k < last; ++k)
@@ -2677,6 +2678,18 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                     {
                         vectorSource.replace(out, output.size(), R"(
     o_c0 = o_color[0];
+    #ifdef SB_VECTOR_COMPOSE_DEBUG
+    if ((pc.flags & 512u) != 0u && (pc.flags & 6144u) != 0u)
+    {
+        uint q = sbVelocityAt(i_i0.xy);
+        bool valid = (q & 65535u) != 65535u;
+        vec2 v = (vec2(float(q & 255u), float((q >> 8u) & 255u)) - 127.0) / 127.0;
+        if ((pc.flags & 2048u) != 0u)
+            o_c0 = valid ? vec4(0.5 + clamp(v * 8.0, -0.5, 0.5), 0.5, 1.0) : vec4(1,0,1,1);
+        else
+            o_c0 = valid ? vec4(0,1,0,1) : vec4(1,0,0,1);
+    }
+    #endif
     if ((pc.flags & 256u) != 0u)
     {
         ivec2 p = ivec2(gl_FragCoord.xy);
@@ -2706,6 +2719,7 @@ uint sbVelocityAt(vec2 uv)
     return imageLoad(sbVelocityImage, clamp(ivec2(uv * vec2(n)), ivec2(0), n - 1)).r;
 }
 )");
+                        if (helper != std::string::npos) vectorSource.insert(decl, "#define SB_VECTOR_COMPOSE_DEBUG\n");
                         glsl = &vectorSource;
                     }
                     else
@@ -12212,7 +12226,22 @@ void main()
             video::FrameRegion(regionW, regionH);
             const float factor = regionH ? std::clamp(float(regionH) / 1080.0f, 0.5f, 2.0f) : 1.0f;
             blurStrength = uint32_t(float(std::clamp(settings::GetInt(settings::Id::MotionBlurStrength), 0, 400)) * factor + 0.5f);
-            if (hybridCompose) pc.flags |= 512u;
+            if (hybridCompose)
+            {
+                pc.flags |= 512u;
+                static const char* view = std::getenv("NFSMW_VECTOR_VIEW");
+                if (view && view[0] == '1') pc.flags |= 2048u;
+                if (view && view[0] == '2') pc.flags |= 4096u;
+                if (std::getenv("NFSMW_VECTOR_AMPLIFY")) pc.flags |= 8192u;
+            }
+            if (VectorHybridEnabled() && s_frame % 120 == 0)
+            {
+                if (FILE* f = fopen("VectorHybrid.log", "a"))
+                {
+                    fprintf(f, "compose frame %llu active=%d written=%d target=%u velocity=%ux%u flags=%x strength=%u\n", (unsigned long long)s_frame, int(hybridCompose), int(s_vectorImageWritten), color[0] ? color[0]->width : 0u, s_vectorWidth, s_vectorHeight, pc.flags, blurStrength);
+                    fclose(f);
+                }
+            }
             if (vectorOnly && radialCompose && !hybridCompose) blurStrength = 0;
             if (radialCompose && blurStrength != 100) pc.flags |= 32u;
             pc.flags |= blurStrength << 16;
@@ -13953,8 +13982,13 @@ void main()
         if (VectorDebugEnabled())
         {
             if (frame % 120 == 0)
-                fprintf(stderr, "[vector-debug] frame %llu replayed %u, tracked %zu\n",
-                    (unsigned long long)frame, s_vectorMatched, s_vectorCur.size());
+            {
+                if (FILE* f = fopen("VectorHybrid.log", "a"))
+                {
+                    fprintf(f, "frame %llu replayed %u tracked %zu\n", (unsigned long long)frame, s_vectorMatched, s_vectorCur.size());
+                    fclose(f);
+                }
+            }
             s_vectorPrev.swap(s_vectorCur);
             s_vectorCur.clear();
             s_vectorMatched = 0;
