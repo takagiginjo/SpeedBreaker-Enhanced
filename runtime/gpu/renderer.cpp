@@ -2714,19 +2714,20 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
         uint center = sbVelocityAt(uv) >> 16u;
         if (center < 65535u)
         {
-            vec2 stepUV = 3.0 / vec2(imageSize(sbVelocityImage));
+            vec2 stepUV = 1.0 / vec2(imageSize(sbVelocityImage));
             float occ = 0.0;
-            for (int j = 0; j < 8; ++j)
+            for (int j = 0; j < 16; ++j)
             {
-                float a = float(j) * 0.7853981634;
-                uint z = sbVelocityAt(uv + vec2(cos(a), sin(a)) * stepUV) >> 16u;
+                float a = float(j & 7) * 0.7853981634 + (j >= 8 ? 0.3926990817 : 0.0);
+                float radius = j < 8 ? 3.0 : 8.0;
+                uint z = sbVelocityAt(uv + vec2(cos(a), sin(a)) * stepUV * radius) >> 16u;
                 if (z < 65535u)
                 {
                     float d = float(center) - float(z);
                     occ += smoothstep(24.0, 160.0, d) * (1.0 - smoothstep(512.0, 2048.0, d));
                 }
             }
-            o_c0.rgb *= 1.0 - 0.25 * occ / 8.0;
+            o_c0.rgb *= 1.0 - 0.40 * occ / 16.0;
         }
     }
     if ((pc.flags & 512u) != 0u && (pc.flags & 6144u) != 0u)
