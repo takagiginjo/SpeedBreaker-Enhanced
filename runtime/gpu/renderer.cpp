@@ -2382,7 +2382,7 @@ namespace gpu::renderer
                         source.insert(at, R"(
     if ((pc.flags & 32u) != 0u)
     {
-        float strength = float((pc.flags >> 16u) & 511u) * 0.01;
+        float strength = float((pc.flags >> 16u) & 1023u) * 0.01;
         vec2 base = it[0].xy;
         it[0].zw = base + (it[0].zw - base) * strength;
         for (int j = 1; j < 4; ++j)
@@ -2603,7 +2603,7 @@ vec4 sbRadialGroup(int first, int last)
         {
             vec2 v = vec2(float(packed & 255u), float((packed >> 8u) & 255u));
             v = (v - 127.0) / 127.0 * 0.125;
-            float strength = float((pc.flags >> 16u) & 511u) * 0.005;
+            float strength = float((pc.flags >> 16u) & 1023u) * 0.005;
             vec4 sum = vec4(0.0);
             float weight = 0.0;
             for (int k = first; k < last; ++k)
@@ -12194,21 +12194,26 @@ void main()
             s_vectorImageWritten = true;
             s_vectorImageReadable = false;
         }
-        if (vectorCompose && color[0] && color[0]->width == s_vectorWidth)
+        // Experimental output-size compensation, calibrated to the 1080p reference.
+        // Both blur paths use UV offsets; compensate the reported presentation-size
+        // difference without changing the menu value or the velocity image.
+        const bool radialCompose = s_vs->hash == 0x3e592c3c1a30f675ull &&
+            (s_ps->hash == gpu::bloom::kCombinePs || s_ps->hash == gpu::bloom::kShotCombinePs) &&
+            (s_vs->info.interpolatorMask & 15u) == 15u;
+        const bool hybridCompose = vectorCompose && color[0] && color[0]->width == s_vectorWidth;
+        uint32_t blurStrength = 100;
+        if (radialCompose || hybridCompose)
         {
-            pc.flags |= 512u;
-            pc.flags |= uint32_t(std::clamp(settings::GetInt(settings::Id::MotionBlurStrength), 0, 400)) << 16;
+            uint32_t regionW = 0, regionH = 0;
+            video::FrameRegion(regionW, regionH);
+            const float factor = regionH ? std::clamp(float(regionH) / 1080.0f, 0.5f, 2.0f) : 1.0f;
+            blurStrength = uint32_t(float(std::clamp(settings::GetInt(settings::Id::MotionBlurStrength), 0, 400)) * factor + 0.5f);
+            if (hybridCompose) pc.flags |= 512u;
+            if (radialCompose && blurStrength != 100) pc.flags |= 32u;
+            pc.flags |= blurStrength << 16;
         }
         if (s_ps->hash == gpu::bloom::kShotCombinePs && settings::GetBool(settings::Id::EnhancedDof))
             pc.flags |= 64u;
-        if (s_vs->hash == 0x3e592c3c1a30f675ull &&
-            (s_ps->hash == gpu::bloom::kCombinePs || s_ps->hash == gpu::bloom::kShotCombinePs) &&
-            (s_vs->info.interpolatorMask & 15u) == 15u)
-        {
-            const uint32_t strength = uint32_t(std::clamp(settings::GetInt(settings::Id::MotionBlurStrength), 0, 400));
-            if (strength != 100)
-                pc.flags |= 32u | (strength << 16);
-        }
         // Ultrawide (game/ultrawide): the 16:9 guest frame is stretched to the
         // screen and the front-end (HUD and menu) matrix is narrowed by s to
         // match. Full-screen front-end layers (fades to black, the dims behind
