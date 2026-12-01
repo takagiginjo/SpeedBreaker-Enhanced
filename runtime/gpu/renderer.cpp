@@ -2599,6 +2599,26 @@ vec4 sbRadialGroup(int first, int last)
     {
         vec2 uv = i_i0.xy;
         uint packed = sbVelocityAt(uv);
+        // Fill small holes only where the original pixel has a recorded depth.
+        if ((packed & 65535u) == 65535u && (packed >> 16u) < 65535u)
+        {
+            vec2 pixel = 1.0 / vec2(imageSize(sbVelocityImage));
+            float best = 257.0;
+            uint candidate = packed;
+            for (int y = -1; y <= 1; ++y)
+                for (int x = -1; x <= 1; ++x)
+                {
+                    if (x == 0 && y == 0) continue;
+                    uint q = sbVelocityAt(uv + vec2(x,y) * pixel);
+                    float d = abs(float(q >> 16u) - float(packed >> 16u));
+                    if ((q & 65535u) != 65535u && d < best)
+                    {
+                        best = d;
+                        candidate = q;
+                    }
+                }
+            packed = candidate;
+        }
         if ((packed & 65535u) != 65535u)
         {
             vec2 v = vec2(float(packed & 255u), float((packed >> 8u) & 255u));
