@@ -12979,6 +12979,41 @@ void main()
                 float(scaleY), barPlan);
         if (sharpMode != gpu::sharp_ui::Mode::Off)
             NoteSharpRect(count, src, pc.posScale, scissor, w * float(scaleX), h * float(scaleY));
+        // Opt-in AO discovery: dump unique shader pairs and target/texture
+        // signatures, including geometry/material passes (not just quads).
+        static const bool aoProbe = [] { const char* v = std::getenv("NFSMW_AO_PROBE"); return v && v[0] == '1'; }();
+        if (aoProbe && color[0])
+        {
+            static std::unordered_set<uint64_t> shaders, signatures;
+            const auto mix = [](uint64_t a, uint64_t b) { return (a ^ b) * 1099511628211ull; };
+            uint64_t key = mix(mix(s_vs->hash, s_ps->hash), color[0]->base);
+            key = mix(key, uint64_t(targetW) << 32 | uint32_t(targetH));
+            key = mix(key, uint64_t(depthControl.z_enable) | (uint64_t(depthControl.z_write_enable) << 1));
+            const uint32_t mask = s_ps->info.texture2DMask | s_ps->info.texture3DMask | s_ps->info.textureCubeMask;
+            for (uint32_t n = 0; n < 32; ++n)
+                if (mask & (1u << n))
+                    key = mix(key, s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6 + 1] & 0x1FFFF000u);
+            if (signatures.size() < 4096 && signatures.insert(key).second)
+            {
+                fprintf(stderr, "[ao-probe] f%llu vs_%016llx ps_%016llx target=%ux%u base=%u vertices=%u depth=%u write=%u tex:",
+                    (unsigned long long)s_frame, (unsigned long long)s_vs->hash, (unsigned long long)s_ps->hash,
+                    uint32_t(targetW), uint32_t(targetH), uint32_t(color[0]->base), uint32_t(count),
+                    uint32_t(depthControl.z_enable), uint32_t(depthControl.z_write_enable));
+                for (uint32_t n = 0; n < 32; ++n)
+                    if (mask & (1u << n))
+                        fprintf(stderr, " %u:%08X", n, s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6 + 1] & 0x1FFFF000u);
+                fprintf(stderr, "\n");
+            }
+            if (shaders.size() < 1024 && shaders.insert(s_ps->hash).second)
+            {
+                std::error_code ec;
+                std::filesystem::create_directories("AOProbe", ec);
+                const auto path = std::format("AOProbe/ps_{:016x}.glsl", s_ps->hash);
+                if (FILE* f = fopen(path.c_str(), "w")) { fputs(s_ps->info.glsl.c_str(), f); fclose(f); }
+                const auto vsPath = std::format("AOProbe/vs_{:016x}.glsl", s_vs->hash);
+                if (FILE* f = fopen(vsPath.c_str(), "w")) { fputs(s_vs->info.glsl.c_str(), f); fclose(f); }
+            }
+        }
         // NFSMW_LOG_DRAWS=<seconds>: every draw of one frame (target, viewport,
         // scissor, textures, shaders), consecutive duplicates folded.
         if (s_logDrawsNow)
