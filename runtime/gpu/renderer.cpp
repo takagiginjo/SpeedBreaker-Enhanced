@@ -2707,6 +2707,28 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                         vectorSource.replace(out, output.size(), R"(
     o_c0 = o_color[0];
     #ifdef SB_VECTOR_COMPOSE_DEBUG
+    // Experimental depth-neighbour occlusion, not the original game AO.
+    if ((pc.flags & 16896u) == 16896u && (pc.flags & 6144u) == 0u)
+    {
+        vec2 uv = i_i0.xy;
+        uint center = sbVelocityAt(uv) >> 16u;
+        if (center < 65535u)
+        {
+            vec2 stepUV = 3.0 / vec2(imageSize(sbVelocityImage));
+            float occ = 0.0;
+            for (int j = 0; j < 8; ++j)
+            {
+                float a = float(j) * 0.7853981634;
+                uint z = sbVelocityAt(uv + vec2(cos(a), sin(a)) * stepUV) >> 16u;
+                if (z < 65535u)
+                {
+                    float d = float(center) - float(z);
+                    occ += smoothstep(24.0, 160.0, d) * (1.0 - smoothstep(512.0, 2048.0, d));
+                }
+            }
+            o_c0.rgb *= 1.0 - 0.25 * occ / 8.0;
+        }
+    }
     if ((pc.flags & 512u) != 0u && (pc.flags & 6144u) != 0u)
     {
         uint q = sbVelocityAt(i_i0.xy);
@@ -12261,6 +12283,7 @@ void main()
                 if (view && view[0] == '1') pc.flags |= 2048u;
                 if (view && view[0] == '2') pc.flags |= 4096u;
                 if (std::getenv("NFSMW_VECTOR_AMPLIFY")) pc.flags |= 8192u;
+                if (std::getenv("NFSMW_EXPERIMENTAL_AO")) pc.flags |= 16384u;
             }
             if (VectorHybridEnabled() && s_frame % 120 == 0)
             {
