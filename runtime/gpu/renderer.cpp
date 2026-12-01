@@ -2708,7 +2708,7 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
     o_c0 = o_color[0];
     #ifdef SB_VECTOR_COMPOSE_DEBUG
     // Experimental depth-neighbour occlusion, not the original game AO.
-    if ((pc.flags & 16896u) == 16896u && (pc.flags & 6144u) == 0u)
+    if ((pc.flags & 16384u) != 0u && (pc.flags & 6144u) == 0u)
     {
         vec2 uv = i_i0.xy;
         uint center = sbVelocityAt(uv) >> 16u;
@@ -10735,11 +10735,7 @@ void main()
         // GPU ring, whose lifetime is only a command-buffer submission.
         bool VectorHybridEnabled()
         {
-            static const bool enabled = [] {
-                const char* v = std::getenv("NFSMW_VECTOR_HYBRID");
-                return v && v[0] == '1';
-            }();
-            return enabled;
+            return true; // Stable shader and descriptor layouts for live mode switching.
         }
         bool VectorDebugEnabled()
         {
@@ -12268,8 +12264,11 @@ void main()
             (s_ps->hash == gpu::bloom::kCombinePs || s_ps->hash == gpu::bloom::kShotCombinePs) &&
             (s_vs->info.interpolatorMask & 15u) == 15u;
         const bool hybridCompose = vectorCompose && color[0] && color[0]->width == s_vectorWidth;
-        static const bool vectorOnly = [] { const char* v = std::getenv("NFSMW_VECTOR_ONLY"); return v && v[0] == '1'; }();
-        if (vectorOnly && (radialCompose || hybridCompose)) pc.flags |= 1024u;
+        const int blurMode = settings::GetInt(settings::Id::MotionBlurType);
+        const char* diagnosticView = std::getenv("NFSMW_VECTOR_VIEW");
+        const bool diagnostic = diagnosticView && (diagnosticView[0] == '1' || diagnosticView[0] == '2');
+        const bool vectorOnly = blurMode == 1 || diagnostic;
+        if ((vectorOnly || blurMode == 2) && (radialCompose || hybridCompose)) pc.flags |= 1024u;
         uint32_t blurStrength = 100;
         if (radialCompose || hybridCompose)
         {
@@ -12279,12 +12278,12 @@ void main()
             blurStrength = uint32_t(float(std::clamp(settings::GetInt(settings::Id::MotionBlurStrength), 0, 400)) * factor + 0.5f);
             if (hybridCompose)
             {
-                pc.flags |= 512u;
+                if (vectorOnly) pc.flags |= 512u;
                 static const char* view = std::getenv("NFSMW_VECTOR_VIEW");
                 if (view && view[0] == '1') pc.flags |= 2048u;
                 if (view && view[0] == '2') pc.flags |= 4096u;
                 if (std::getenv("NFSMW_VECTOR_AMPLIFY")) pc.flags |= 8192u;
-                if (std::getenv("NFSMW_EXPERIMENTAL_AO")) pc.flags |= 16384u;
+                if (settings::GetBool(settings::Id::ExperimentalAo)) pc.flags |= 16384u;
             }
             if (VectorHybridEnabled() && s_frame % 120 == 0)
             {
@@ -12294,7 +12293,7 @@ void main()
                     fclose(f);
                 }
             }
-            if (vectorOnly && radialCompose && !hybridCompose) blurStrength = 0;
+            if (blurMode == 2 || (vectorOnly && radialCompose && !hybridCompose)) blurStrength = 0;
             if (radialCompose && blurStrength != 100) pc.flags |= 32u;
             pc.flags |= blurStrength << 16;
         }
