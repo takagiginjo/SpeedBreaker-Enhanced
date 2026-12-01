@@ -64,6 +64,9 @@ namespace settings
         EnhancedBloom,
         MotionBlurType,
         ExperimentalAo,
+        AoIntensity,
+        AoView,
+        ObjectShutter,
         MotionBlurStrength,
         EnhancedDof,
         ShadowEdges,     // the sun shadow's edges: Smooth (PCF) or Classic (gpu/shadow_auto.h ShadowEdgesSmooth)
