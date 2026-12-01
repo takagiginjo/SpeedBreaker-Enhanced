@@ -2617,7 +2617,7 @@ vec4 sbRadialGroup(int first, int last)
                     // Longer UV trajectories need more tolerance on sloped surfaces.
                     // Keep a bounded, soft rejection to limit silhouette bleeding.
                     float depthDelta = abs(float(tap >> 16u) - float(packed >> 16u));
-                    float tolerance = clamp(128.0 + length(p - uv) * 16384.0, 128.0, 2048.0);
+                    float tolerance = clamp(256.0 + length(p - uv) * 24576.0, 256.0, 3072.0);
                     float tapWeight = 1.0 - smoothstep(tolerance * 0.5, tolerance, depthDelta);
                     if (tapWeight > 0.0)
                     {
