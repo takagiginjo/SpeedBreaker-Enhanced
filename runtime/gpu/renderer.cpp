@@ -10691,25 +10691,40 @@ void main()
         std::unordered_map<uint64_t, VectorHistoryEntry> s_vectorPrev, s_vectorCur;
         uint32_t s_vectorMatched = 0;
         Image s_vectorImage;
+        std::map<std::pair<uint32_t, uint32_t>, Image> s_vectorImages;
+        uint32_t s_vectorWidth = 0, s_vectorHeight = 0;
         uint64_t s_vectorImageFrame = ~uint64_t(0);
         bool s_vectorImageWritten = false;
         bool s_vectorImageReadable = false;
 
-        // Fixed 2x scene for this first experiment. Other resolutions retain
-        // radial blur; the storage descriptor still has a valid image.
+        // Match the active scene scale, not the padded EDRAM target.
+        // Retain images by size so recorded/in-flight descriptors stay valid.
         void PrepareVectorImage()
         {
             if (!VectorHybridEnabled()) return;
-            if (!s_vectorImage.view || s_vectorImageFrame != s_frame)
+            const uint32_t width = uint32_t(s_renderScale.x.EdgeAt(1280));
+            const uint32_t height = uint32_t(s_renderScale.y.EdgeAt(720));
+            const bool resized = width != s_vectorWidth || height != s_vectorHeight;
+            if (!s_vectorImage.view || resized || s_vectorImageFrame != s_frame)
             {
                 EndPass();
                 Begin();
-                if (!s_vectorImage.view)
+                if (!s_vectorImage.view || resized)
                 {
-                    s_vectorImage = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, {2560, 1440, 1}, 1,
-                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                        VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
-                    ToGeneral(s_vectorImage.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+                    auto& image = s_vectorImages[{width, height}];
+                    if (!image.view)
+                    {
+                        image = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, {width, height, 1}, 1,
+                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
+                        ToGeneral(image.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+                    }
+                    s_vectorImage = image;
+                    s_vectorWidth = width;
+                    s_vectorHeight = height;
+                    s_vectorPrev.clear();
+                    s_vectorCur.clear();
+                    fprintf(stderr, "[vector-hybrid] scene velocity image %ux%u\n", width, height);
                 }
                 FullBarrier();
                 VkClearColorValue clear{};
@@ -11787,7 +11802,7 @@ void main()
         const bool vectorGeometry = VectorDebugEnabled() && color[0] && depth && color[0]->base == 0 &&
             color[0]->pitch == 1280 && depthControl.z_enable && depthControl.z_write_enable &&
             count > 6 && ((pc.indexInfo >> 3) & 3u) == 0 &&
-            (!VectorHybridEnabled() || (color[0]->width == 2560 && hostSamples == 1));
+            (!VectorHybridEnabled() || (color[0]->width == s_vectorWidth && hostSamples == 1));
         if (vectorGeometry && !s_vs->info.constRelative && !s_ps->info.constRelative)
         {
             auto mix = [](uint64_t h, uint64_t x) { return (h ^ x) * 1099511628211ull; };
@@ -12173,13 +12188,13 @@ void main()
         if (VectorHybridEnabled() && vectorGeometry)
         {
             pc.flags |= 256u;
-            float fx = w * scaleX / 2560.0f, fy = h * scaleY / 1440.0f;
+            float fx = w * scaleX / float(s_vectorWidth), fy = h * scaleY / float(s_vectorHeight);
             memcpy(&pc.vfRedirect[0][3], &fx, 4);
             memcpy(&pc.vfRedirect[1][3], &fy, 4);
             s_vectorImageWritten = true;
             s_vectorImageReadable = false;
         }
-        if (vectorCompose && color[0] && color[0]->width == 2560)
+        if (vectorCompose && color[0] && color[0]->width == s_vectorWidth)
         {
             pc.flags |= 512u;
             pc.flags |= uint32_t(std::clamp(settings::GetInt(settings::Id::MotionBlurStrength), 0, 400)) << 16;
