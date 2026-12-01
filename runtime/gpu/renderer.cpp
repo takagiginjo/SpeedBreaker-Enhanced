@@ -2621,6 +2621,8 @@ vec4 sbRadialGroup(int first, int last)
         }
     }
 #endif
+    if ((pc.flags & 1024u) != 0u)
+        return texture(t2d_0, i_i0.xy, fetchLodBias(0u));
     vec2 base = i_i0.xy;
     vec2 delta = i_i3.zw - base;
     vec4 sum = vec4(0.0);
@@ -12201,6 +12203,8 @@ void main()
             (s_ps->hash == gpu::bloom::kCombinePs || s_ps->hash == gpu::bloom::kShotCombinePs) &&
             (s_vs->info.interpolatorMask & 15u) == 15u;
         const bool hybridCompose = vectorCompose && color[0] && color[0]->width == s_vectorWidth;
+        static const bool vectorOnly = [] { const char* v = std::getenv("NFSMW_VECTOR_ONLY"); return v && v[0] == '1'; }();
+        if (vectorOnly && (radialCompose || hybridCompose)) pc.flags |= 1024u;
         uint32_t blurStrength = 100;
         if (radialCompose || hybridCompose)
         {
@@ -12209,6 +12213,7 @@ void main()
             const float factor = regionH ? std::clamp(float(regionH) / 1080.0f, 0.5f, 2.0f) : 1.0f;
             blurStrength = uint32_t(float(std::clamp(settings::GetInt(settings::Id::MotionBlurStrength), 0, 400)) * factor + 0.5f);
             if (hybridCompose) pc.flags |= 512u;
+            if (vectorOnly && radialCompose && !hybridCompose) blurStrength = 0;
             if (radialCompose && blurStrength != 100) pc.flags |= 32u;
             pc.flags |= blurStrength << 16;
         }
@@ -12995,14 +13000,19 @@ void main()
                     key = mix(key, s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6 + 1] & 0x1FFFF000u);
             if (signatures.size() < 4096 && signatures.insert(key).second)
             {
-                fprintf(stderr, "[ao-probe] f%llu vs_%016llx ps_%016llx target=%ux%u base=%u vertices=%u depth=%u write=%u tex:",
+                std::error_code ec;
+                std::filesystem::create_directories("AOProbe", ec);
+                FILE* trace = fopen("AOProbe/draws.log", "a");
+                FILE* out = trace ? trace : stderr;
+                fprintf(out, "[ao-probe] f%llu vs_%016llx ps_%016llx target=%ux%u base=%u vertices=%u depth=%u write=%u tex:",
                     (unsigned long long)s_frame, (unsigned long long)s_vs->hash, (unsigned long long)s_ps->hash,
                     uint32_t(targetW), uint32_t(targetH), uint32_t(color[0]->base), uint32_t(count),
                     uint32_t(depthControl.z_enable), uint32_t(depthControl.z_write_enable));
                 for (uint32_t n = 0; n < 32; ++n)
                     if (mask & (1u << n))
-                        fprintf(stderr, " %u:%08X", n, s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6 + 1] & 0x1FFFF000u);
-                fprintf(stderr, "\n");
+                        fprintf(out, " %u:%08X", n, s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6 + 1] & 0x1FFFF000u);
+                fprintf(out, "\n");
+                if (trace) fclose(trace);
             }
             if (shaders.size() < 1024 && shaders.insert(s_ps->hash).second)
             {
