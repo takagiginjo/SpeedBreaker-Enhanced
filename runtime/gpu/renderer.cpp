@@ -2717,12 +2717,18 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
         {
             vec2 v = (vec2(float(packed & 255u), float((packed >> 8u) & 255u)) - 127.0) / 127.0 * 0.125;
             float radialScale = max(float((pc.flags >> 16u) & 1023u) * 0.01, 0.01);
-            vec2 residual = v + (i_i3.zw - uv) / radialScale;
-            float confidence = smoothstep(0.002, 0.008, length(residual));
+            // Radial displacement is artistic, not a physical camera vector.
+            // Never manufacture motion on a nearly stationary screen-space pixel.
+            float rawSpeed = length(v);
+            vec2 cameraEstimate = (i_i3.zw - uv) / radialScale;
+            cameraEstimate *= min(1.0, rawSpeed / max(length(cameraEstimate), 0.00001));
+            vec2 residual = v + cameraEstimate;
+            float confidence = smoothstep(0.002, 0.008, rawSpeed)
+                             * smoothstep(0.002, 0.008, length(residual));
             if (confidence > 0.0)
             {
-                vec2 extra = residual * 1.5;
-                extra *= min(1.0, 0.075 / max(length(extra), 0.00001));
+                vec2 extra = residual * 0.5;
+                extra *= min(1.0, min(0.025, rawSpeed * 0.5) / max(length(extra), 0.00001));
                 vec4 centerColor = texture(t2d_0, uv, fetchLodBias(0u));
                 vec3 sum = centerColor.rgb;
                 float weight = 1.0;
@@ -2732,7 +2738,13 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                     uint q = sbVelocityAt(p);
                     float dz = abs(float(q >> 16u) - float(packed >> 16u));
                     float w = (q & 65535u) != 65535u ? 1.0 - smoothstep(128.0, 768.0, dz) : 0.0;
-                    if (w > 0.0) { sum += texture(t2d_0, p, fetchLodBias(0u)).rgb * w; weight += w; }
+                    if (w > 0.0)
+                    {
+                        vec2 tapV = (vec2(float(q & 255u), float((q >> 8u) & 255u)) - 127.0) / 127.0 * 0.125;
+                        w *= 1.0 - smoothstep(0.004, 0.016, length(tapV - v));
+                        sum += texture(t2d_0, p, fetchLodBias(0u)).rgb * w;
+                        weight += w;
+                    }
                 }
                 o_c0.rgb = max(vec3(0.0), o_c0.rgb + (sum / weight - centerColor.rgb) * confidence);
             }
