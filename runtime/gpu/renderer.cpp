@@ -2723,12 +2723,12 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
             vec2 cameraEstimate = (i_i3.zw - uv) / radialScale;
             cameraEstimate *= min(1.0, rawSpeed / max(length(cameraEstimate), 0.00001));
             vec2 residual = v + cameraEstimate;
-            float confidence = smoothstep(0.002, 0.008, rawSpeed)
-                             * smoothstep(0.002, 0.008, length(residual));
+            float confidence = smoothstep(0.0015, 0.006, rawSpeed)
+                             * smoothstep(0.0015, 0.006, length(residual));
             if (confidence > 0.0)
             {
-                vec2 extra = residual * 0.5;
-                extra *= min(1.0, min(0.025, rawSpeed * 0.5) / max(length(extra), 0.00001));
+                vec2 extra = residual * 0.75;
+                extra *= min(1.0, min(0.035, rawSpeed * 0.75) / max(length(extra), 0.00001));
                 vec4 centerColor = texture(t2d_0, uv, fetchLodBias(0u));
                 vec3 sum = centerColor.rgb;
                 float weight = 1.0;
