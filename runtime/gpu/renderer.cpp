@@ -2611,11 +2611,19 @@ vec4 sbRadialGroup(int first, int last)
             {
                 vec2 p = clamp(uv - v * strength * (float(k + 1) / 31.0), vec2(0.0), vec2(1.0));
                 uint tap = sbVelocityAt(p);
-                if ((tap & 65535u) != 65535u &&
-                    abs(float(tap >> 16u) - float(packed >> 16u)) <= 128.0)
+                if ((tap & 65535u) != 65535u)
                 {
-                    sum += texture(t2d_0, p, fetchLodBias(0u));
-                    weight += 1.0;
+                    // Adaptive depth tolerance in packed depth units.
+                    // Longer UV trajectories need more tolerance on sloped surfaces.
+                    // Keep a bounded, soft rejection to limit silhouette bleeding.
+                    float depthDelta = abs(float(tap >> 16u) - float(packed >> 16u));
+                    float tolerance = clamp(128.0 + length(p - uv) * 16384.0, 128.0, 2048.0);
+                    float tapWeight = 1.0 - smoothstep(tolerance * 0.5, tolerance, depthDelta);
+                    if (tapWeight > 0.0)
+                    {
+                        sum += texture(t2d_0, p, fetchLodBias(0u)) * tapWeight;
+                        weight += tapWeight;
+                    }
                 }
             }
             return weight > 0.0 ? sum / weight : texture(t2d_0, uv, fetchLodBias(0u));
