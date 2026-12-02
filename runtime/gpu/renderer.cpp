@@ -2723,13 +2723,18 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
             float rawSpeed = length(v);
             vec2 cameraEstimate = (i_i3.zw - uv) / radialScale;
             cameraEstimate *= min(1.0, rawSpeed / max(length(cameraEstimate), 0.00001));
-            vec2 residual = v + cameraEstimate;
-            float confidence = smoothstep(0.0015, 0.006, rawSpeed)
-                             * smoothstep(0.0015, 0.006, length(residual));
+            // Subtract only the component explained by the stock radial direction.
+            // Do not cancel tangential motion from passing traffic or rotating wheels.
+            vec2 radial = uv - vec2(0.5);
+            vec2 dir = radial / max(length(radial), 0.00001);
+            float explained = min(max(dot(v, dir), 0.0), length(cameraEstimate));
+            vec2 residual = v - dir * explained;
+            float confidence = smoothstep(0.0006, 0.0025, rawSpeed)
+                             * smoothstep(0.0006, 0.003, length(residual));
             if (confidence > 0.0)
             {
-                vec2 extra = residual * sbShutter;
-                extra *= min(1.0, min(min(0.075, 0.05 * sbShutter), rawSpeed * sbShutter) / max(length(extra), 0.00001));
+                vec2 extra = residual * sbShutter * 2.0;
+                extra *= min(1.0, min(min(0.075, 0.05 * sbShutter), rawSpeed * sbShutter * 2.0) / max(length(extra), 0.00001));
                 vec4 centerColor = texture(t2d_0, uv, fetchLodBias(0u));
                 vec3 sum = centerColor.rgb;
                 float weight = 1.0;
@@ -2743,8 +2748,11 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                     {
                         vec2 tapV = (vec2(float(q & 255u), float((q >> 8u) & 255u)) - 127.0) / 127.0 * 0.125;
                         w *= 1.0 - smoothstep(0.004, 0.016, length(tapV - v));
-                        sum += texture(t2d_0, p, fetchLodBias(0u)).rgb * w;
-                        weight += w;
+                        if (w > 0.0)
+                        {
+                            sum += texture(t2d_0, p, fetchLodBias(0u)).rgb * w;
+                            weight += w;
+                        }
                     }
                 }
                 o_c0.rgb = max(vec3(0.0), o_c0.rgb + (sum / weight - centerColor.rgb) * confidence);
@@ -12015,7 +12023,13 @@ void main()
             color[0]->pitch == 1280 && depthControl.z_enable && depthControl.z_write_enable &&
             count > 6 && ((pc.indexInfo >> 3) & 3u) == 0 &&
             (!VectorHybridEnabled() || (color[0]->width == s_vectorWidth && hostSamples == 1));
-        if (vectorGeometry && !s_vs->info.constRelative && !s_ps->info.constRelative)
+        // AO needs depth, not previous-frame vertex replay. Keep layouts stable for live switching.
+        const int historyMode = settings::GetInt(settings::Id::MotionBlurType);
+        static const char* historyView = std::getenv("NFSMW_VECTOR_VIEW");
+        const bool needMotionHistory = historyMode == 1 || (historyMode == 3 && settings::GetInt(settings::Id::ObjectShutter) > 0) ||
+            (historyView && (historyView[0] == '1' || historyView[0] == '2'));
+        uint32_t historyBytes = 4096;
+        if (vectorGeometry && needMotionHistory && !s_vs->info.constRelative && !s_ps->info.constRelative)
         {
             auto mix = [](uint64_t h, uint64_t x) { return (h ^ x) * 1099511628211ull; };
             uint64_t id = mix(mix(s_vs->hash, s_ps->hash), count);
@@ -12032,9 +12046,8 @@ void main()
                     id = mix(mix(id, v[0]), v[1]);
                     hasVertex = true;
                 }
-            for (uint32_t n = 0; n < 32; ++n)
-                if ((s_ps->info.texture2DMask | s_ps->info.texture3DMask | s_ps->info.textureCubeMask) & (1u << n))
-                    id = mix(id, s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6 + 1]);
+            for (uint32_t bits = s_ps->info.texture2DMask | s_ps->info.texture3DMask | s_ps->info.textureCubeMask; bits; bits &= bits - 1)
+                id = mix(id, s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + uint32_t(__builtin_ctz(bits)) * 6 + 1]);
             if (hasVertex && s_vectorCur.size() < 8192)
             {
                 auto [it, inserted] = s_vectorCur.try_emplace(id);
@@ -12049,6 +12062,7 @@ void main()
                         for (uint32_t q = 0; q < 4; ++q)
                             for (uint64_t bits = s_vs->info.constUsed[q]; bits; bits &= bits - 1, ++slot)
                                 memcpy(dst.data() + slot * 4, &s_regs[0x4000 + (q * 64 + uint32_t(__builtin_ctzll(bits))) * 4], 16);
+                        historyBytes = std::max(16u, slot * 16u);
                     }
                     auto old = s_vectorPrev.find(id);
                     if (old != s_vectorPrev.end() && !old->second.duplicate)
@@ -12062,7 +12076,7 @@ void main()
                 s_lastConstantsSubmission != s_submissionCounter || !s_recording ||
                 constLayoutVs != s_lastConstLayoutVs || constLayoutPs != s_lastConstLayoutPs;
             VkDeviceSize need = (uploadConstants ? kConstantsSize : 0) + (useIndices ? 256 + indexBytes : 0) +
-                (copyCount ? 256 + copyBytes : 0) + (previousVector ? 4096 : 0);
+                (copyCount ? 256 + copyBytes : 0) + (previousVector ? historyBytes : 0);
             if (need == 0)
                 break;
             uint64_t before = s_submissionCounter;
@@ -12072,8 +12086,8 @@ void main()
             if (previousVector)
             {
                 vectorRing = uint32_t(at);
-                memcpy(s_ringHost + at, previousVector->constants.data(), 4096);
-                at += 4096;
+                memcpy(s_ringHost + at, previousVector->constants.data(), historyBytes);
+                at += historyBytes;
                 ++s_vectorMatched;
             }
             if (uploadConstants)
