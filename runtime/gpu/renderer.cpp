@@ -2796,6 +2796,15 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                 // Reject coverage hidden by later opaque geometry.
                 float coverage = (c != 0xffffffffu && (c >> 16u) <= center + 2u)
                     ? 1.0 - float(c & 65535u) / 65535.0 : 0.0;
+                // Optical depths add; transmittances multiply. Nearest depth remains a coarse visibility gate.
+                if (coverage > 0.0)
+                {
+                    uint optical = imageLoad(sbOpacityImage, clamp(ivec2(uv * vec2(n)), ivec2(0), n - 1)).r;
+                    coverage = 1.0 - exp(-float(optical) / 4096.0);
+                    uint protection = pc.vfRedirect[2].w;
+                    if (protection == 1u) coverage = 1.0 - pow(1.0 - coverage, 4.0);
+                    if (protection == 2u) coverage = 1.0;
+                }
                 // Hard exclusion uses raw coverage deliberately, bypassing depth rejection.
                 if (sbAoDiag == 6144u) coverage = c != 0xffffffffu ? 1.0 : 0.0;
                 o_c0.rgb *= 1.0 - ao * (1.0 - coverage);
@@ -2834,6 +2843,7 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
             {
                 uint z = uint(clamp(gl_FragCoord.z, 0.0, 1.0) * 65534.0);
                 imageAtomicMin(sbCoverageImage, p, (z << 16u) | uint(round((1.0 - alpha) * 65535.0)));
+                imageAtomicAdd(sbOpacityImage, p, uint(round(-log(max(1.0 - alpha, 0.001)) * 4096.0)));
             }
         }
     }
@@ -2861,6 +2871,7 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
 #define SB_VECTOR_HYBRID
 layout(set = 1, binding = 126, r32ui) uniform uimage2D sbVelocityImage;
 layout(set = 1, binding = 125, r32ui) uniform uimage2D sbCoverageImage;
+layout(set = 1, binding = 124, r32ui) uniform uimage2D sbOpacityImage;
 layout(location = 16) in vec2 sbVelocity;
 uint sbVelocityAt(vec2 uv)
 {
@@ -3007,6 +3018,7 @@ uint sbVelocityAt(vec2 uv)
                 }
             if (VectorHybridEnabled())
             {
+                bindings.push_back({ 124, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr });
                 bindings.push_back({ 125, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr });
                 bindings.push_back({ 126, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr });
             }
@@ -10856,6 +10868,8 @@ void main()
         uint32_t s_vectorMatched = 0;
         Image s_vectorImage;
         Image s_coverageImage;
+        Image s_opacityImage;
+        std::map<std::pair<uint32_t, uint32_t>, Image> s_opacityImages;
         std::map<std::pair<uint32_t, uint32_t>, Image> s_coverageImages;
         std::map<std::pair<uint32_t, uint32_t>, Image> s_vectorImages;
         uint32_t s_vectorWidth = 0, s_vectorHeight = 0;
@@ -10895,6 +10909,15 @@ void main()
                         ToGeneral(coverage.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
                     }
                     s_coverageImage = coverage;
+                    auto& opacity = s_opacityImages[{width, height}];
+                    if (!opacity.view)
+                    {
+                        opacity = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, {width, height, 1}, 1,
+                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
+                        ToGeneral(opacity.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+                    }
+                    s_opacityImage = opacity;
                     s_vectorWidth = width;
                     s_vectorHeight = height;
                     s_vectorPrev.clear();
@@ -10907,6 +10930,8 @@ void main()
                 VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 vkCmdClearColorImage(s_cmd, s_vectorImage.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
                 vkCmdClearColorImage(s_cmd, s_coverageImage.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
+                clear.uint32[0] = 0;
+                vkCmdClearColorImage(s_cmd, s_opacityImage.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
                 FullBarrier();
                 s_vectorImageFrame = s_frame;
                 s_vectorImageWritten = false;
@@ -12437,6 +12462,7 @@ void main()
                 }
                 pc.flags |= uint32_t(std::clamp(settings::GetInt(settings::Id::ObjectShutter), 0, 200) / 50) << 26;
                 pc.flags |= uint32_t(std::clamp(settings::GetInt(settings::Id::AoIntensity), 0, 200) / 50) << 29;
+                pc.vfRedirect[2][3] = uint32_t(std::clamp(settings::GetInt(settings::Id::AoProtection), 0, 2));
             }
             if (std::getenv("NFSMW_VECTOR_LOG") && s_frame % 120 == 0)
             {
@@ -13367,7 +13393,7 @@ void main()
             uint32_t setOffset = ~0u;
             VkPipelineLayout textureLayout = VK_NULL_HANDLE;
             uint32_t textureCount = ~0u;
-            VkDescriptorImageInfo textures[99];
+            VkDescriptorImageInfo textures[100];
             DrawConstants pc{};
         };
         static_assert(sizeof(BoundState) <= 4096, "BoundState must fit the one page it is aligned to");
@@ -13464,7 +13490,7 @@ void main()
         }
 #endif
 
-        VkWriteDescriptorSet writes[99];
+        VkWriteDescriptorSet writes[100];
         uint32_t writeCount = 0;
         for (uint32_t d = 0; d < 3; d++)
             for (uint32_t n = 0; n < 32; n++)
@@ -13480,6 +13506,7 @@ void main()
             }
         VkDescriptorImageInfo vectorInfo{VK_NULL_HANDLE, s_vectorImage.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo coverageInfo{VK_NULL_HANDLE, s_coverageImage.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo opacityInfo{VK_NULL_HANDLE, s_opacityImage.view, VK_IMAGE_LAYOUT_GENERAL};
         if (VectorHybridEnabled())
         {
             VkWriteDescriptorSet& wds = writes[writeCount++];
@@ -13494,6 +13521,12 @@ void main()
             coverage.descriptorCount = 1;
             coverage.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             coverage.pImageInfo = &coverageInfo;
+            VkWriteDescriptorSet& opacity = writes[writeCount++];
+            opacity = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+            opacity.dstBinding = 124;
+            opacity.descriptorCount = 1;
+            opacity.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            opacity.pImageInfo = &opacityInfo;
         }
         if (uiMaskInfo.imageView)
         {

@@ -185,6 +185,9 @@ namespace settings
             { 4, "2x", "2x (3200x3200)" },
         };
 
+        constexpr EnumEntry kAoProtectionTypes[] = {
+            { 0, "Soft" }, { 1, "Strong" }, { 2, "Complete" },
+        };
         constexpr EnumEntry kMotionBlurTypes[] = {
             { 0, "original", "Original" },
             { 1, "vector", "Vector" },
@@ -395,6 +398,10 @@ namespace settings
               .table = "video", .key = "ao_intensity", .label = "AO Intensity",
               .description = "Relative to the original experimental AO strength.",
               .env = "NFSMW_AO_INTENSITY", .defaultValue = 100, .min = 0, .max = 200, .step = 50, .unit = "%" },
+            { .id = Id::AoProtection, .category = Category::Graphics, .type = Type::Enum, .apply = Apply::Live,
+              .table = "video", .key = "ao_protection", .label = "AO Transparency Protection",
+              .description = "Soft uses accumulated opacity, Strong increases protection, Complete excludes depth-accepted transparent pixels. Experimental.",
+              .env = "NFSMW_AO_PROTECTION", .defaultValue = 1, .entries = kAoProtectionTypes },
             { .id = Id::AoView, .category = Category::Graphics, .type = Type::Bool, .apply = Apply::Live,
               .table = "video", .key = "ao_view", .label = "AO Mask View",
               .description = "White is unoccluded, dark is occluded; magenta is missing depth.",

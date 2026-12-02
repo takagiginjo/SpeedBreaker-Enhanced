@@ -65,6 +65,7 @@ namespace settings
         MotionBlurType,
         ExperimentalAo,
         AoIntensity,
+        AoProtection,
         AoView,
         ObjectShutter,
         MotionBlurStrength,
