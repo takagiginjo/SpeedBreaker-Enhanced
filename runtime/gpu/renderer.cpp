@@ -2751,8 +2751,10 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
             }
         }
     }
+    // AO diagnostic modes reuse the vector view bits only when AO view bit is set.
+    uint sbAoDiag = (pc.flags & 16u) != 0u ? (pc.flags & 6144u) : 0u;
     // Experimental depth-neighbour occlusion, not the original game AO.
-    if ((pc.flags & 16384u) != 0u && (pc.flags & 6144u) == 0u)
+    if ((pc.flags & 16384u) != 0u && ((pc.flags & 6144u) == 0u || sbAoDiag == 6144u))
     {
         vec2 uv = i_i0.xy;
         uint center = sbVelocityAt(uv) >> 16u;
@@ -2786,7 +2788,7 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                 }
             }
             float ao = clamp(0.40 * occ / 16.0 * float((pc.flags >> 29u) & 7u) * 0.5, 0.0, 0.95);
-            if ((pc.flags & 16u) != 0u) o_c0 = vec4(vec3(1.0 - ao), 1.0);
+            if ((pc.flags & 16u) != 0u && sbAoDiag == 0u) o_c0 = vec4(vec3(1.0 - ao), 1.0);
             else
             {
                 ivec2 n = imageSize(sbCoverageImage);
@@ -2794,12 +2796,23 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                 // Reject coverage hidden by later opaque geometry.
                 float coverage = (c != 0xffffffffu && (c >> 16u) <= center + 2u)
                     ? 1.0 - float(c & 65535u) / 65535.0 : 0.0;
+                // Hard exclusion uses raw coverage deliberately, bypassing depth rejection.
+                if (sbAoDiag == 6144u) coverage = c != 0xffffffffu ? 1.0 : 0.0;
                 o_c0.rgb *= 1.0 - ao * (1.0 - coverage);
             }
         }
     }
-    if ((pc.flags & 16u) != 0u && (sbVelocityAt(i_i0.xy) >> 16u) == 65535u) o_c0 = vec4(1,0,1,1);
-    if ((pc.flags & 512u) != 0u && (pc.flags & 6144u) != 0u)
+    if (sbAoDiag == 2048u || sbAoDiag == 4096u)
+    {
+        ivec2 n = imageSize(sbCoverageImage);
+        uint c = imageLoad(sbCoverageImage, clamp(ivec2(i_i0.xy * vec2(n)), ivec2(0), n - 1)).r;
+        uint center = sbVelocityAt(i_i0.xy) >> 16u;
+        bool captured = c != 0xffffffffu;
+        bool accepted = captured && center < 65535u && (c >> 16u) <= center + 2u;
+        o_c0 = vec4(vec3((sbAoDiag == 2048u ? captured : accepted) ? 1.0 : 0.0), 1.0);
+    }
+    if ((pc.flags & 16u) != 0u && sbAoDiag == 0u && (sbVelocityAt(i_i0.xy) >> 16u) == 65535u) o_c0 = vec4(1,0,1,1);
+    if ((pc.flags & 512u) != 0u && (pc.flags & 6144u) != 0u && sbAoDiag == 0u)
     {
         uint q = sbVelocityAt(i_i0.xy);
         bool valid = (q & 65535u) != 65535u;
@@ -12382,11 +12395,14 @@ void main()
                 fclose(f);
             }
         }
+        const char* aoDiagEnv = std::getenv("NFSMW_AO_COVERAGE_VIEW");
+        const unsigned aoDiagMode = aoDiagEnv && aoDiagEnv[0] >= '1' && aoDiagEnv[0] <= '3' ? unsigned(aoDiagEnv[0] - '0') : 0u;
+        const bool broadAoCapture = aoDiagMode != 0 && std::getenv("NFSMW_AO_COVERAGE_BROAD");
         if (VectorHybridEnabled() && !vectorCompose && color[0] && depth &&
             color[0]->base == 0 && color[0]->pitch == 1280 && color[0]->width == s_vectorWidth &&
             hostSamples == 1 && depthControl.z_enable && !depthControl.z_write_enable &&
-            (key.colorMask & 7u) && (key.blend[0] & 0x1FFF1FFFu) == 0x07060706u &&
-            settings::GetBool(settings::Id::ExperimentalAo))
+            (key.colorMask & 7u) && (broadAoCapture ? key.blend[0] != ~0u : (key.blend[0] & 0x1FFF1FFFu) == 0x07060706u) &&
+            (settings::GetBool(settings::Id::ExperimentalAo) || aoDiagMode != 0))
         {
             pc.flags |= 16u;
             s_vectorImageReadable = false;
@@ -12414,6 +12430,11 @@ void main()
                 const bool aoView = settings::GetBool(settings::Id::AoView) && !diagnostic;
                 if (settings::GetBool(settings::Id::ExperimentalAo) || aoView) pc.flags |= 16384u;
                 if (aoView) pc.flags |= 16u;
+                if (aoDiagMode != 0 && !diagnostic)
+                {
+                    pc.flags |= 16384u | 16u;
+                    pc.flags |= aoDiagMode << 11;
+                }
                 pc.flags |= uint32_t(std::clamp(settings::GetInt(settings::Id::ObjectShutter), 0, 200) / 50) << 26;
                 pc.flags |= uint32_t(std::clamp(settings::GetInt(settings::Id::AoIntensity), 0, 200) / 50) << 29;
             }
