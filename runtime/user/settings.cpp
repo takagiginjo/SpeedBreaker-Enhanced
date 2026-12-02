@@ -186,7 +186,7 @@ namespace settings
         };
 
         constexpr EnumEntry kAoProtectionTypes[] = {
-            { 0, "Soft" }, { 1, "Strong" }, { 2, "Complete" },
+            { 0, "soft", "Soft" }, { 1, "strong", "Strong" }, { 2, "complete", "Complete" },
         };
         constexpr EnumEntry kMotionBlurTypes[] = {
             { 0, "original", "Original" },
