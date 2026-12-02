@@ -2775,6 +2775,7 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                 slope[axis] = abs(g) < 512.0 ? g : 0.0;
             }
             float occ = 0.0;
+            float nearSky = 0.0;
             for (int j = 0; j < 16; ++j)
             {
                 float a = float(j & 7) * 0.7853981634 + (j >= 8 ? 0.3926990817 : 0.0);
@@ -2784,10 +2785,16 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                 if (z < 65535u)
                 {
                     float d = float(center) + dot(slope, offset) - float(z);
-                    occ += smoothstep(24.0, 160.0, d) * (1.0 - smoothstep(512.0, 2048.0, d));
+                    occ += smoothstep(24.0, 160.0, d) * (1.0 - smoothstep(384.0, 1024.0, d));
+                    // A far discontinuity is not a local contact surface.
+                    nearSky += smoothstep(1024.0, 4096.0, float(z) - float(center));
                 }
+                else nearSky += 1.0;
             }
-            float ao = clamp(0.40 * occ / 16.0 * float((pc.flags >> 29u) & 7u) * 0.5, 0.0, 0.95);
+            // Suppress occlusion near missing/far depth (rooflines and foliage),
+            // without blurring the depth buffer or altering its velocity users.
+            float edgeConfidence = 1.0 - smoothstep(0.0, 4.0, nearSky);
+            float ao = clamp(0.40 * occ / 16.0 * edgeConfidence * float((pc.flags >> 29u) & 7u) * 0.5, 0.0, 0.95);
             if ((pc.flags & 16u) != 0u && sbAoDiag == 0u) o_c0 = vec4(vec3(1.0 - ao), 1.0);
             else
             {
@@ -2799,11 +2806,14 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                 // Optical depths add; transmittances multiply. Nearest depth remains a coarse visibility gate.
                 if (coverage > 0.0)
                 {
-                    uint optical = imageLoad(sbOpacityImage, clamp(ivec2(uv * vec2(n)), ivec2(0), n - 1)).r;
-                    coverage = 1.0 - exp(-float(optical) / 4096.0);
                     uint protection = pc.vfRedirect[2].w;
-                    if (protection == 1u) coverage = 1.0 - pow(1.0 - coverage, 4.0);
                     if (protection == 2u) coverage = 1.0;
+                    else
+                    {
+                        uint optical = imageLoad(sbOpacityImage, clamp(ivec2(uv * vec2(n)), ivec2(0), n - 1)).r;
+                        coverage = 1.0 - exp(-float(optical) / 4096.0);
+                        if (protection == 1u) coverage = 1.0 - pow(1.0 - coverage, 4.0);
+                    }
                 }
                 // Hard exclusion uses raw coverage deliberately, bypassing depth rejection.
                 if (sbAoDiag == 6144u) coverage = c != 0xffffffffu ? 1.0 : 0.0;
@@ -2843,7 +2853,8 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
             {
                 uint z = uint(clamp(gl_FragCoord.z, 0.0, 1.0) * 65534.0);
                 imageAtomicMin(sbCoverageImage, p, (z << 16u) | uint(round((1.0 - alpha) * 65535.0)));
-                imageAtomicAdd(sbOpacityImage, p, uint(round(-log(max(1.0 - alpha, 0.001)) * 4096.0)));
+                if (pc.vfRedirect[2].w != 2u)
+                    imageAtomicAdd(sbOpacityImage, p, uint(round(-log(max(1.0 - alpha, 0.001)) * 4096.0)));
             }
         }
     }
@@ -3563,7 +3574,7 @@ uint sbVelocityAt(vec2 uv)
             if (settings::GetBool(settings::Id::EnhancedBloom))
             {
                 s_bloomAuto = false;
-                s_bloom = gpu::bloom::kFill | gpu::bloom::kScale | gpu::bloom::kFilter | gpu::bloom::kSceneHost;
+                s_bloom = gpu::bloom::kFill | gpu::bloom::kScale | gpu::bloom::kFilter;
             }
             // NFSMW_BLOOM (gpu/bloom.h, GitHub #106; unset: auto).
             if (const char* v = std::getenv("NFSMW_BLOOM"))
@@ -12430,6 +12441,7 @@ void main()
             (settings::GetBool(settings::Id::ExperimentalAo) || aoDiagMode != 0))
         {
             pc.flags |= 16u;
+            pc.vfRedirect[2][3] = uint32_t(std::clamp(settings::GetInt(settings::Id::AoProtection), 0, 2));
             s_vectorImageReadable = false;
         }
         const int blurMode = settings::GetInt(settings::Id::MotionBlurType);
