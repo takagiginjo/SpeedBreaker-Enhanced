@@ -232,9 +232,9 @@ extern "C" __declspec(dllexport) int SB_TestScene(VkPhysicalDevice physical,VkDe
  return TestReconstruction(physical,device,queue,family,mode,gipa,gdpa,instance,images,views,w,h);
 }
 
-extern "C" __declspec(dllexport) int SB_RecordLive(VkDevice device,VkCommandBuffer cmd,
+extern "C" __declspec(dllexport) int SB_RecordLiveJitter(VkDevice device,VkCommandBuffer cmd,
  VkImage color,VkImageView cv,VkImage depth,VkImageView dv,VkImage motion,VkImageView mv,
- VkImage output,VkImageView ov,uint32_t w,uint32_t h,uint32_t mode,uint64_t frame)
+ VkImage output,VkImageView ov,uint32_t w,uint32_t h,uint32_t mode,uint64_t frame,float jitterX,float jitterY)
 {
  if(mode<1 || mode>4) return 0;
  auto& slot=liveSlots[mode];
@@ -265,6 +265,7 @@ extern "C" __declspec(dllexport) int SB_RecordLive(VkDevice device,VkCommandBuff
  auto rm=NVSDK_NGX_Create_ImageView_Resource_VK(mv,motion,range,VK_FORMAT_R16G16_SFLOAT,w,h,false);
  auto ro=NVSDK_NGX_Create_ImageView_Resource_VK(ov,output,range,VK_FORMAT_R8G8B8A8_UNORM,1920,1080,true);
  NVSDK_NGX_VK_DLSS_Eval_Params ep{};ep.Feature.pInColor=&rc;ep.Feature.pInOutput=&ro;ep.pInDepth=&rd;ep.pInMotionVectors=&rm;
+ ep.InJitterOffsetX=jitterX;ep.InJitterOffsetY=jitterY;
  ep.InRenderSubrectDimensions={w,h};ep.InReset=(!count||frame!=previous+1);ep.InMVScaleX=ep.InMVScaleY=1;ep.InPreExposure=ep.InExposureScale=1;
  auto r=NGX_VULKAN_EVALUATE_DLSS_EXT(cmd,liveFeature,liveParams,&ep);
  if(!NVSDK_NGX_SUCCEED(r)){Log("Live Evaluate failed: 0x%08x\n",unsigned(r));disabled=true;return 0;}

@@ -10993,6 +10993,18 @@ void main()
 
         // Match the active scene scale, not the padded EDRAM target.
         // Retain images by size so recorded/in-flight descriptors stay valid.
+        std::array<float,2> TemporalJitter(uint64_t frame)
+        {
+            static const bool enabled=[] { const char* v=std::getenv("NFSMW_DLSS_JITTER"); return !v || v[0]!='0'; }();
+            if(!enabled || !video::TemporalLiveEnabled()) return {0.f,0.f};
+            const int mode=settings::GetInt(settings::Id::TemporalMode);
+            const unsigned w=mode==1?1920:mode==2?1280:mode==3?1114:960;
+            const unsigned h=mode==1?1080:mode==2?720:mode==3?626:540;
+            if(s_vectorWidth!=w || s_vectorHeight!=h) return {0.f,0.f};
+            auto halton=[](unsigned i,unsigned base) { float f=1.f,r=0.f; while(i){f/=float(base);r+=f*float(i%base);i/=base;}return r; };
+            unsigned phase=unsigned(frame%16)+1;
+            return {halton(phase,2)-.5f,halton(phase,3)-.5f};
+        }
         bool CaptureDepthNeeded()
         {
             static const bool diagnostic=[] {
@@ -11095,6 +11107,7 @@ void main(){
                 CreateComputePipeline(shader,b,5,8,set,layout,pipeline,"");
             }
             EndPass(); Begin(); FullBarrier();
+            ++s_stateEpoch; // compute/NGX changes shared push constants and descriptor state
             const VkFormat formats[]={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_R32_SFLOAT,VK_FORMAT_R16G16_SFLOAT};
             struct TemporalImages { Image inputs[3]{}; Image output{}; uint32_t w=0,h=0; };
             static TemporalImages slots[5]{};
@@ -11129,7 +11142,7 @@ void main(){
             FullBarrier();
             if(live)
             {
-                bool ok=video::RecordTemporalScene(s_cmd,imgs[0].image,imgs[0].view,imgs[1].image,imgs[1].view,imgs[2].image,imgs[2].view,output.image,output.view,width,height,s_frame);
+                bool ok=video::RecordTemporalScene(s_cmd,imgs[0].image,imgs[0].view,imgs[1].image,imgs[1].view,imgs[2].image,imgs[2].view,output.image,output.view,width,height,s_frame,TemporalJitter(s_frame)[0],TemporalJitter(s_frame)[1]);
                 FullBarrier();
                 return ok?output.view:VK_NULL_HANDLE;
             }
@@ -13530,6 +13543,16 @@ void main(){
                 float(scaleY), barPlan);
         if (sharpMode != gpu::sharp_ui::Mode::Off)
             NoteSharpRect(count, src, pc.posScale, scissor, w * float(scaleX), h * float(scaleY));
+        // Subpixel jitter on main-scene depth-tested geometry only. Same
+        // offset on current and replay projection: vectors remain unjittered.
+        if(liveTemporal && captureDepth && color[0] && depth &&
+           color[0]->base==0 && color[0]->pitch==1280 && depthControl.z_enable &&
+           !vectorCompose && hostSamples==1 && w>0 && h>0)
+        {
+            auto jitter=TemporalJitter(s_frame);
+            pc.posScale[2]+=2.f*jitter[0]/(float(w)*float(scaleX));
+            pc.posScale[3]+=2.f*jitter[1]/(float(h)*float(scaleY));
+        }
         // Opt-in AO discovery: dump unique shader pairs and target/texture
         // signatures, including geometry/material passes (not just quads).
         static const bool aoProbe = [] { const char* v = std::getenv("NFSMW_AO_PROBE"); return v && v[0] == '1'; }();

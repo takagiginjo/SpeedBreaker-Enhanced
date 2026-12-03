@@ -2157,7 +2157,10 @@ void main()
             s_hdrTargets = {};
         }
         // Read every frame: the settings menu changes them live.
-        bool AaEnabled() { return settings::GetBool(settings::Id::AntiAliasing); }
+        bool AaEnabled() {
+            static const bool bypass=[] { const char* v=std::getenv("NFSMW_DLSS_BYPASS_AA"); return v && v[0]=='1'; }();
+            return settings::GetBool(settings::Id::AntiAliasing) && !(bypass && TemporalLiveEnabled());
+        }
         bool Bicubic() { return settings::GetInt(settings::Id::Scaling) == int32_t(settings::ScalingMode::Bicubic); }
         float Sharpen() { return std::clamp(settings::GetFloat(settings::Id::Sharpening), 0.0f, 1.0f); }
 
@@ -6555,13 +6558,13 @@ void main()
 #endif
     }
     bool RecordTemporalScene(VkCommandBuffer cmd,VkImage color,VkImageView cv,VkImage depth,VkImageView dv,
-        VkImage motion,VkImageView mv,VkImage output,VkImageView ov,uint32_t w,uint32_t h,uint64_t frame)
+        VkImage motion,VkImageView mv,VkImage output,VkImageView ov,uint32_t w,uint32_t h,uint64_t frame,float jitterX,float jitterY)
     {
 #ifdef _WIN32
         if(!TemporalLiveEnabled()) return false;
-        using Fn=int (*)(VkDevice,VkCommandBuffer,VkImage,VkImageView,VkImage,VkImageView,VkImage,VkImageView,VkImage,VkImageView,uint32_t,uint32_t,uint32_t,uint64_t);
-        auto fn=reinterpret_cast<Fn>(GetProcAddress(s_temporalModule,"SB_RecordLive"));
-        return fn && fn(s_device,cmd,color,cv,depth,dv,motion,mv,output,ov,w,h,uint32_t(settings::GetInt(settings::Id::TemporalMode)),frame)!=0;
+        using Fn=int (*)(VkDevice,VkCommandBuffer,VkImage,VkImageView,VkImage,VkImageView,VkImage,VkImageView,VkImage,VkImageView,uint32_t,uint32_t,uint32_t,uint64_t,float,float);
+        auto fn=reinterpret_cast<Fn>(GetProcAddress(s_temporalModule,"SB_RecordLiveJitter"));
+        return fn && fn(s_device,cmd,color,cv,depth,dv,motion,mv,output,ov,w,h,uint32_t(settings::GetInt(settings::Id::TemporalMode)),frame,jitterX,jitterY)!=0;
 #else
         return false;
 #endif
