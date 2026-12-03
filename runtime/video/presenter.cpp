@@ -4347,7 +4347,7 @@ void main()
             // Optional ABI-1 extension, called before any renderer submissions.
             // Older probe DLLs remain compatible.
             using TestFn = int (*)(VkPhysicalDevice, VkDevice, VkQueue, uint32_t, uint32_t, PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr, VkInstance);
-            if (s_ngxInitialized && requested != 0)
+            if (s_ngxInitialized && requested != 0 && !std::getenv("NFSMW_DLSS_LIVE"))
                 if (auto test = reinterpret_cast<TestFn>(GetProcAddress(s_temporalModule, "SB_TestReconstruction")))
                     test(s_physical, s_device, s_queue, s_queueFamily, uint32_t(requested), vkGetInstanceProcAddr, vkGetDeviceProcAddr, s_instance);
             fprintf(stderr, "[dlss-probe] requested mode %s; evaluation not implemented; existing upscaler retained\n", modes[requested]);
@@ -6543,6 +6543,28 @@ void main()
     PostTiming GetPostTiming()
     {
         return { s_postFrames.load(), s_postAaNs.load(), s_postNs.load() };
+    }
+
+    bool TemporalLiveEnabled()
+    {
+#ifdef _WIN32
+        static const bool enabled=[] { const char* v=std::getenv("NFSMW_DLSS_LIVE"); return v && v[0]=='1'; }();
+        return enabled && s_ngxInitialized && s_temporalModule && settings::GetInt(settings::Id::TemporalMode)>0;
+#else
+        return false;
+#endif
+    }
+    bool RecordTemporalScene(VkCommandBuffer cmd,VkImage color,VkImageView cv,VkImage depth,VkImageView dv,
+        VkImage motion,VkImageView mv,VkImage output,VkImageView ov,uint32_t w,uint32_t h,uint64_t frame)
+    {
+#ifdef _WIN32
+        if(!TemporalLiveEnabled()) return false;
+        using Fn=int (*)(VkDevice,VkCommandBuffer,VkImage,VkImageView,VkImage,VkImageView,VkImage,VkImageView,VkImage,VkImageView,uint32_t,uint32_t,uint32_t,uint64_t);
+        auto fn=reinterpret_cast<Fn>(GetProcAddress(s_temporalModule,"SB_RecordLive"));
+        return fn && fn(s_device,cmd,color,cv,depth,dv,motion,mv,output,ov,w,h,uint32_t(settings::GetInt(settings::Id::TemporalMode)),frame)!=0;
+#else
+        return false;
+#endif
     }
 
     bool TestTemporalScene(VkImage color, VkImageView colorView, VkImage depth, VkImageView depthView,

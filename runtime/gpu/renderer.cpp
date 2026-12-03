@@ -2750,10 +2750,11 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
             {
                 // Estimate the scene-to-composite gain locally. Preserve additive
                 // bloom and avoid injecting unscaled raw-scene differences.
-                vec3 gain = clamp(o_c0.rgb / max(center, vec3(0.08)), vec3(0.0), vec3(1.5));
-                vec3 residual = max(vec3(0.0), o_c0.rgb - center * gain);
+                const vec3 luma = vec3(0.2126,0.7152,0.0722);
+                float gain = clamp(dot(o_c0.rgb,luma)/max(dot(center,luma),0.08),0.0,1.5);
+                vec3 residual = o_c0.rgb - center * gain;
                 vec3 replacement = residual + blurred * gain;
-                o_c0.rgb = mix(o_c0.rgb, replacement, 1.0 - protect);
+                o_c0.rgb = max(vec3(0.0),mix(o_c0.rgb, replacement, 1.0 - protect));
             }
         }
     }
@@ -11049,7 +11050,7 @@ void main()
         }
 
         // A one-shot capture deliberately synchronizes, never on the normal render path.
-        void TestSceneInputs(const VkDescriptorImageInfo& source, uint32_t width, uint32_t height)
+        VkImageView TestSceneInputs(const VkDescriptorImageInfo& source, uint32_t width, uint32_t height, bool live=false)
         {
             static VkDescriptorSetLayout set{}; static VkPipelineLayout layout{}; static VkPipeline pipeline{};
             if (!pipeline)
@@ -11077,11 +11078,22 @@ void main(){
             }
             EndPass(); Begin(); FullBarrier();
             const VkFormat formats[]={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_R32_SFLOAT,VK_FORMAT_R16G16_SFLOAT};
-            Image imgs[3]{};
+            static Image persistent[3]{}, output{};
+            static uint32_t pw=0,ph=0;
+            Image local[3]{};
+            Image* imgs=live?persistent:local;
+            if(live && pw && (pw!=width||ph!=height)) return VK_NULL_HANDLE;
             for(uint32_t i=0;i<3;++i)
             {
+                if(imgs[i].view) continue;
                 imgs[i]=CreateImage(VK_IMAGE_TYPE_2D,formats[i],{width,height,1},1,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_VIEW_TYPE_2D,VK_IMAGE_ASPECT_COLOR_BIT);
                 ToGeneral(imgs[i].image,VK_IMAGE_ASPECT_COLOR_BIT,1);
+            }
+            if(live && !output.view)
+            {
+                pw=width;ph=height;
+                output=CreateImage(VK_IMAGE_TYPE_2D,VK_FORMAT_R8G8B8A8_UNORM,{1920,1080,1},1,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_VIEW_TYPE_2D,VK_IMAGE_ASPECT_COLOR_BIT);
+                ToGeneral(output.image,VK_IMAGE_ASPECT_COLOR_BIT,1);
             }
             FullBarrier();
             VkDescriptorImageInfo infos[5]={source,{VK_NULL_HANDLE,s_vectorImage.view,VK_IMAGE_LAYOUT_GENERAL},
@@ -11094,10 +11106,17 @@ void main(){
             vkCmdPushConstants(s_cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,8,size);
             vkCmdDispatch(s_cmd,(width+7)/8,(height+7)/8,1);
             FullBarrier();
+            if(live)
+            {
+                bool ok=video::RecordTemporalScene(s_cmd,imgs[0].image,imgs[0].view,imgs[1].image,imgs[1].view,imgs[2].image,imgs[2].view,output.image,output.view,width,height,s_frame);
+                FullBarrier();
+                return ok?output.view:VK_NULL_HANDLE;
+            }
             Flush();
             bool ok=video::TestTemporalScene(imgs[0].image,imgs[0].view,imgs[1].image,imgs[1].view,imgs[2].image,imgs[2].view,width,height);
-            for(auto& im:imgs) DestroyImage(im);
+            for(auto& im:local) DestroyImage(im);
             if(FILE* f=fopen("TemporalInputs.log","a")) {fprintf(f,"Real scene reconstruction %ux%u: %s\n",width,height,ok?"PASS":"FAIL"); fclose(f);}
+            return VK_NULL_HANDLE;
         }
 
         struct HfrConst { uint16_t index; uint32_t v[4]; };
@@ -12004,8 +12023,11 @@ void main(){
         // One-shot opt-in game scene reconstruction. Run before allocating
         // this draw's ring data, because the test drains the renderer queue.
         static bool sceneTestDone=false;
+        static uint64_t liveFrame=~uint64_t(0);
+        static VkImageView liveView=VK_NULL_HANDLE;
+        const bool liveTemporal=video::TemporalLiveEnabled();
         const char* sceneTest=std::getenv("NFSMW_DLSS_SCENE_TEST");
-        if (!sceneTestDone && sceneTest && sceneTest[0]=='1' && s_frame>=1800 && vectorCompose && (layout.psMasks[0]&1u))
+        if ((liveTemporal || (!sceneTestDone && sceneTest && sceneTest[0]=='1' && s_frame>=1800)) && vectorCompose && (layout.psMasks[0]&1u))
         {
             const int mode=settings::GetInt(settings::Id::TemporalMode);
             const uint32_t targetW=mode==1?1920:mode==2?1280:mode==3?1114:960;
@@ -12015,11 +12037,24 @@ void main(){
                 for(const auto& [key,t]:s_textures)
                     if(t && t->width==targetW && t->height==targetH && t->format==VK_FORMAT_R8G8B8A8_UNORM)
                         for(const auto& [swizzle,view]:t->views)
-                            if(!sceneTestDone && view==textureInfos[0].imageView)
+                            if(view==textureInfos[0].imageView)
                             {
-                                sceneTestDone=true;
-                                TestSceneInputs(textureInfos[0],targetW,targetH);
+                                if(liveTemporal)
+                                {
+                                    if(liveFrame!=s_frame)
+                                    {
+                                        liveFrame=s_frame;
+                                        liveView=TestSceneInputs(textureInfos[0],targetW,targetH,true);
+                                    }
+                                }
+                                else if(!sceneTestDone)
+                                {
+                                    sceneTestDone=true;
+                                    TestSceneInputs(textureInfos[0],targetW,targetH);
+                                }
                             }
+                if(liveTemporal && liveFrame==s_frame && liveView)
+                    textureInfos[0].imageView=liveView;
             }
         }
 
@@ -12193,7 +12228,7 @@ void main(){
         // Explicit diagnostic only: do not spend CPU on replay just because
         // a startup-only DLSS preset was selected.
         static const bool temporalTrace = [] { const char* v=std::getenv("NFSMW_TEMPORAL_TRACE"); return v && v[0]=='1'; }();
-        const bool needMotionHistory = temporalTrace || std::getenv("NFSMW_DLSS_SCENE_TEST") || (historyView && (historyView[0] == '1' || historyView[0] == '2'));
+        const bool needMotionHistory = liveTemporal || temporalTrace || std::getenv("NFSMW_DLSS_SCENE_TEST") || (historyView && (historyView[0] == '1' || historyView[0] == '2'));
         uint32_t historyBytes = 4096;
         if (vectorGeometry && needMotionHistory && !s_vs->info.constRelative && !s_ps->info.constRelative)
         {

@@ -174,6 +174,11 @@ namespace video
 
     // nullptr when running headless.
     const VulkanContext* GetVulkan();
+    bool RecordTemporalScene(VkCommandBuffer cmd, VkImage color, VkImageView cv,
+        VkImage depth, VkImageView dv, VkImage motion, VkImageView mv,
+        VkImage output, VkImageView ov, uint32_t w, uint32_t h, uint64_t frame);
+    bool TemporalLiveEnabled();
+
     // One-shot real scene test, before stock composite and HUD.
     bool TestTemporalScene(VkImage color, VkImageView colorView, VkImage depth, VkImageView depthView,
         VkImage motion, VkImageView motionView, uint32_t width, uint32_t height);

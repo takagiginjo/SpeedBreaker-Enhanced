@@ -57,7 +57,9 @@ static int Initialize(VkInstance instance, VkPhysicalDevice physical, VkDevice d
     }
     return 1;
 }
-static void Shutdown(VkDevice device) { Log("Shutdown: 0x%08x\n", unsigned(NVSDK_NGX_VULKAN_Shutdown1(device))); }
+static NVSDK_NGX_Handle* liveFeature=nullptr;
+static NVSDK_NGX_Parameter* liveParams=nullptr;
+static void Shutdown(VkDevice device) { if(liveFeature) NVSDK_NGX_VULKAN_ReleaseFeature(liveFeature); if(liveParams) NVSDK_NGX_VULKAN_DestroyParameters(liveParams); liveFeature=nullptr; liveParams=nullptr; Log("Shutdown: 0x%08x\n", unsigned(NVSDK_NGX_VULKAN_Shutdown1(device))); }
 extern "C" __declspec(dllexport) const SbTemporalApi* SB_GetTemporalApi(uint32_t version) {
     static const SbTemporalApi api{sizeof(SbTemporalApi), Extensions, Initialize, Shutdown};
     return version == SB_TEMPORAL_ABI ? &api : nullptr;
@@ -222,4 +224,41 @@ extern "C" __declspec(dllexport) int SB_TestScene(VkPhysicalDevice physical,VkDe
 {
  const VkImage images[]={color,depth,motion}; const VkImageView views[]={cv,dv,mv};
  return TestReconstruction(physical,device,queue,family,mode,gipa,gdpa,instance,images,views,w,h);
+}
+
+extern "C" __declspec(dllexport) int SB_RecordLive(VkDevice device,VkCommandBuffer cmd,
+ VkImage color,VkImageView cv,VkImage depth,VkImageView dv,VkImage motion,VkImageView mv,
+ VkImage output,VkImageView ov,uint32_t w,uint32_t h,uint32_t mode,uint64_t frame)
+{
+ static bool disabled=false; static uint32_t oldW=0,oldH=0,oldMode=0; static uint64_t previous=0, count=0;
+ if(disabled || mode<1 || mode>4) return 0;
+ const auto quality=mode==1?NVSDK_NGX_PerfQuality_Value_DLAA:mode==2?NVSDK_NGX_PerfQuality_Value_MaxQuality:mode==3?NVSDK_NGX_PerfQuality_Value_Balanced:NVSDK_NGX_PerfQuality_Value_MaxPerf;
+ if(liveFeature && (w!=oldW||h!=oldH||mode!=oldMode)) return 0; // immutable allocation until restart
+ if(!liveFeature)
+ {
+  auto r=NVSDK_NGX_VULKAN_GetCapabilityParameters(&liveParams);
+  if(!NVSDK_NGX_SUCCEED(r)||!liveParams){disabled=true;return 0;}
+  unsigned iw=0,ih=0,mx=0,my=0,mn=0,mm=0;float sharp=0;
+  r=NGX_DLSS_GET_OPTIMAL_SETTINGS(liveParams,1920,1080,quality,&iw,&ih,&mx,&my,&mn,&mm,&sharp);
+  if(!NVSDK_NGX_SUCCEED(r)||w!=iw||h!=ih){Log("Live input mismatch %ux%u expected %ux%u\n",w,h,iw,ih);disabled=true;return 0;}
+  NVSDK_NGX_DLSS_Create_Params cp{};cp.Feature.InWidth=w;cp.Feature.InHeight=h;cp.Feature.InTargetWidth=1920;cp.Feature.InTargetHeight=1080;cp.Feature.InPerfQualityValue=quality;
+  cp.InFeatureCreateFlags=NVSDK_NGX_DLSS_Feature_Flags_MVLowRes|NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
+  r=NGX_VULKAN_CREATE_DLSS_EXT1(device,cmd,1,1,&liveFeature,liveParams,&cp);
+  Log("Live CreateFeature: 0x%08x %ux%u -> 1920x1080\n",unsigned(r),w,h);
+  if(!NVSDK_NGX_SUCCEED(r)||!liveFeature){disabled=true;return 0;}
+  oldW=w;oldH=h;oldMode=mode;
+  // Creation is recorded in this submission; evaluate beginning next frame.
+  return 0;
+ }
+ VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+ auto rc=NVSDK_NGX_Create_ImageView_Resource_VK(cv,color,range,VK_FORMAT_R8G8B8A8_UNORM,w,h,false);
+ auto rd=NVSDK_NGX_Create_ImageView_Resource_VK(dv,depth,range,VK_FORMAT_R32_SFLOAT,w,h,false);
+ auto rm=NVSDK_NGX_Create_ImageView_Resource_VK(mv,motion,range,VK_FORMAT_R16G16_SFLOAT,w,h,false);
+ auto ro=NVSDK_NGX_Create_ImageView_Resource_VK(ov,output,range,VK_FORMAT_R8G8B8A8_UNORM,1920,1080,true);
+ NVSDK_NGX_VK_DLSS_Eval_Params ep{};ep.Feature.pInColor=&rc;ep.Feature.pInOutput=&ro;ep.pInDepth=&rd;ep.pInMotionVectors=&rm;
+ ep.InRenderSubrectDimensions={w,h};ep.InReset=(!count||frame!=previous+1);ep.InMVScaleX=ep.InMVScaleY=1;ep.InPreExposure=ep.InExposureScale=1;
+ auto r=NGX_VULKAN_EVALUATE_DLSS_EXT(cmd,liveFeature,liveParams,&ep);
+ if(!NVSDK_NGX_SUCCEED(r)){Log("Live Evaluate failed: 0x%08x\n",unsigned(r));disabled=true;return 0;}
+ previous=frame;++count;if(count==1||count%120==0)Log("Live Evaluate success: %llu frames, game frame %llu\n",(unsigned long long)count,(unsigned long long)frame);
+ return 1;
 }

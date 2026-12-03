@@ -330,7 +330,7 @@ namespace settings
                   : "How the game's picture is enlarged to the screen. Bicubic is sharp, bilinear softer.",
               .env = "NFSMW_SCALING", .defaultValue = double(ScalingMode::Bicubic), .entries = kScalingEntries },
             { .id = Id::TemporalMode, .category = Category::Graphics, .type = Type::Enum, .apply = Apply::Restart,
-              .table = "video", .key = "temporal_mode", .label = "DLSS / DLAA (Test Only)",
+              .table = "video", .key = "temporal_mode", .label = "DLSS / DLAA (Experimental)",
               .description = "Select the requested experimental preset. Runs an isolated NGX reconstruction test at startup if the compatible add-on is installed. Gameplay continues with existing AA and upscaling. Restart required.",
               .env = "NFSMW_TEMPORAL_MODE", .defaultValue = 0, .entries = kTemporalModes },
             { .id = Id::AspectRatio, .category = Category::Display, .type = Type::Enum, .apply = Apply::Live,
