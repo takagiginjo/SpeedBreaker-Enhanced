@@ -3479,6 +3479,14 @@ uvec2 sbModernCarDepth()
         // one.
         gpu::RenderScale WantedRenderScale(int32_t setting, uint32_t regionW, uint32_t regionH)
         {
+            // The scaled EDRAM path currently supports 1x and above only.
+            // Keep the user's manual setting intact for the non-temporal path.
+            if (video::TemporalLiveEnabled())
+            {
+                const int mode = settings::GetInt(settings::Id::TemporalMode);
+                if (mode == 1) return { gpu::AxisScale{3,2}, gpu::AxisScale{3,2} };
+                if (mode == 2) return {};
+            }
             if (setting > 0)
             {
                 gpu::AxisScale a = gpu::AxisFromHalves(uint32_t(std::clamp(setting, 2, 6)));
@@ -10596,7 +10604,7 @@ void main()
                     return;  // no picture to size it for: keep the scale
             }
             gpu::RenderScale want = WantedRenderScale(setting, regionW, regionH);
-            const bool splitCapped = split && !(video::SplitScreenScale(want, regionW, regionH, s_scaleBudget) == want);
+            const bool splitCapped = split && !video::TemporalLiveEnabled() && !(video::SplitScreenScale(want, regionW, regionH, s_scaleBudget) == want);
             if (splitCapped)
                 want = video::SplitScreenScale(want, regionW, regionH, s_scaleBudget);
             if (want == s_renderScale)
@@ -10607,7 +10615,7 @@ void main()
             }
             // Only the picture's size moved (Auto, native rows or columns):
             // once it has settled.
-            if (setting == s_resolutionSetting)
+            if (setting == s_resolutionSetting && !video::TemporalLiveEnabled())
             {
                 if (!(want == s_autoWant))
                 {
