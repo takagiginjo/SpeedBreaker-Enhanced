@@ -2715,16 +2715,8 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
     {
         vec2 uv = i_i0.xy;
         uint z = sbVelocityAt(uv) >> 16u;
-        // Chase-camera hypothesis: the lower central body of the car is a
-        // useful near-depth reference, not a semantic car ID.
-        uint carZ = min(sbVelocityAt(vec2(0.50, 0.68)) >> 16u,
-                        sbVelocityAt(vec2(0.50, 0.73)) >> 16u);
-        float central = (1.0 - smoothstep(0.10, 0.20, abs(uv.x - 0.5)))
-                      * smoothstep(0.48, 0.58, uv.y)
-                      * (1.0 - smoothstep(0.80, 0.93, uv.y));
-        float nearCar = carZ < 65535u && z < 65535u
-            ? 1.0 - smoothstep(96.0, 768.0, float(z) - float(carZ)) : 0.0;
-        float protect = central * nearCar;
+        uvec2 carDepth = sbModernCarDepth();
+        float protect = sbModernProtect(uv, z, carDepth.x, carDepth.y);
         vec2 delta = i_i3.zw - uv;
         if (modernMode == 1u && protect < 0.999 && length(delta) > 0.00001)
         {
@@ -2735,13 +2727,20 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
             {
                 vec2 p = clamp(uv + delta * (float(k) / 31.0), vec2(0.0), vec2(1.0));
                 uint tap = sbVelocityAt(p) >> 16u;
-                float w = 0.0;
-                if (z == 65535u) w = tap == 65535u ? 1.0 : 0.0;
-                else if (tap < 65535u)
+                // Permit foliage/sky silhouette integration while retaining
+                // stronger rejection close to the protected car.
+                float sameSurface = 0.0;
+                if (z == 65535u || tap == 65535u)
+                    sameSurface = z == tap ? 1.0 : 0.0;
+                else
                 {
-                    float tolerance = clamp(256.0 + length(p-uv)*24576.0, 256.0, 2048.0);
-                    w = 1.0 - smoothstep(tolerance*0.5, tolerance, abs(float(tap)-float(z)));
+                    float tolerance = clamp(384.0 + length(p-uv)*32768.0, 384.0, 3072.0);
+                    sameSurface = 1.0 - smoothstep(tolerance*0.5, tolerance, abs(float(tap)-float(z)));
                 }
+                float tapProtect = sbModernProtect(p, tap, carDepth.x, carDepth.y);
+                float boundary = max(protect, tapProtect);
+                float w = mix(mix(0.65, 1.0, sameSurface), sameSurface, boundary);
+                w *= 1.0 - max(0.0, tapProtect-protect);
                 if (w > 0.0) { sum += texture(t2d_0, p, fetchLodBias(0u)).rgb * w; weight += w; }
             }
             o_c0.rgb = max(vec3(0.0), o_c0.rgb + (sum / weight - center) * (1.0 - protect));
@@ -2883,10 +2882,8 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
     {
         vec2 uv = i_i0.xy;
         uint z = sbVelocityAt(uv) >> 16u;
-        uint carZ = min(sbVelocityAt(vec2(0.50,0.68)) >> 16u, sbVelocityAt(vec2(0.50,0.73)) >> 16u);
-        float central = (1.0-smoothstep(0.10,0.20,abs(uv.x-0.5))) * smoothstep(0.48,0.58,uv.y) * (1.0-smoothstep(0.80,0.93,uv.y));
-        float nearCar = carZ < 65535u && z < 65535u ? 1.0-smoothstep(96.0,768.0,float(z)-float(carZ)) : 0.0;
-        o_c0 = z == 65535u ? vec4(1,0,1,1) : vec4(vec3(central*nearCar),1);
+        uvec2 carDepth = sbModernCarDepth();
+        o_c0 = z == 65535u ? vec4(1,0,1,1) : vec4(vec3(sbModernProtect(uv,z,carDepth.x,carDepth.y)),1);
     }
     if ((pc.flags & 512u) != 0u && (pc.flags & 6144u) != 0u && sbAoDiag == 0u)
     {
@@ -2945,6 +2942,27 @@ uint sbVelocityAt(vec2 uv)
 {
     ivec2 n = imageSize(sbVelocityImage);
     return imageLoad(sbVelocityImage, clamp(ivec2(uv * vec2(n)), ivec2(0), n - 1)).r;
+}
+float sbModernProtect(vec2 uv, uint z, uint nearZ, uint farZ)
+{
+    if (z == 65535u || nearZ == 65535u || farZ == 65535u) return 0.0;
+    float x = abs(uv.x - 0.5);
+    float width = mix(0.075, 0.115, smoothstep(0.56, 0.69, uv.y));
+    float shape = (1.0 - smoothstep(width, width + 0.035, x))
+                * smoothstep(0.49, 0.55, uv.y)
+                * (1.0 - smoothstep(0.78, 0.815, uv.y));
+    float front = smoothstep(float(nearZ)-384.0, float(nearZ)-96.0, float(z));
+    float back = 1.0 - smoothstep(float(farZ)+128.0, float(farZ)+640.0, float(z));
+    return shape * front * back;
+}
+uvec2 sbModernCarDepth()
+{
+    uint bumper = sbVelocityAt(vec2(0.50,0.73)) >> 16u;
+    uint cabin = sbVelocityAt(vec2(0.50,0.59)) >> 16u;
+    // Guard against a reference that lands on sky or distant road.
+    if (bumper == 65535u) return uvec2(65535u);
+    if (cabin == 65535u || abs(float(cabin)-float(bumper)) > 4096.0) cabin = bumper;
+    return uvec2(min(bumper,cabin), max(bumper,cabin));
 }
 )");
                         if (helper != std::string::npos) vectorSource.insert(decl, "#define SB_VECTOR_COMPOSE_DEBUG\n");
