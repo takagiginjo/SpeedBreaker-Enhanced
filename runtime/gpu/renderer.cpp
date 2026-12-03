@@ -4327,6 +4327,94 @@ uvec2 sbModernCarDepth()
             s_pendingClears.insert(s_pendingClears.end(), kept.begin(), kept.end());
         }
 
+        // Experimental separate output-scale target. Guest resolves remain
+        // authoritative; a matching full-frame resolve can also retain a
+        // high-resolution copy for the presenter without changing EDRAM layout.
+        RenderTarget s_fullCompositeTarget{};
+        RenderTarget* s_fullCompositeGuest = nullptr;
+        uint64_t s_fullCompositeFrame = ~uint64_t(0);
+        std::map<std::pair<uint32_t,uint32_t>, Image> s_fullCompositeImages, s_fullCompositeSnapshots;
+        struct FullCompositeSnapshot {
+            Image image{}; uint32_t width=0,height=0,base=0,bytes=0,endian=0,format=0;
+            bool swap=false; uint64_t frame=~uint64_t(0),sequence=0;
+        } s_fullCompositeSnapshot;
+        bool FullCompositeEnabled()
+        {
+            static const bool on=[] {const char* v=std::getenv("NFSMW_DLSS_FULL_COMPOSITE");return v&&v[0]=='1';}();
+            return on;
+        }
+        void CompositeBlit(const Image& src,uint32_t sw,uint32_t sh,const Image& dst,uint32_t dw,uint32_t dh)
+        {
+            VkImageBlit r{};
+            r.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+            r.dstSubresource=r.srcSubresource;
+            r.srcOffsets[1]={int32_t(sw),int32_t(sh),1};
+            r.dstOffsets[1]={int32_t(dw),int32_t(dh),1};
+            vkCmdBlitImage(s_cmd,src.image,VK_IMAGE_LAYOUT_GENERAL,dst.image,VK_IMAGE_LAYOUT_GENERAL,1,&r,VK_FILTER_LINEAR);
+        }
+        void FinishFullComposite()
+        {
+            if(!s_fullCompositeGuest) return;
+            EndPass(); Begin(); FullBarrier();
+            auto* guest=s_fullCompositeGuest;
+            auto& rt=s_fullCompositeTarget;
+            CompositeBlit(rt.image,rt.width,rt.height,guest->image,guest->width,guest->height);
+            FullBarrier();
+            guest->areaFrame=~uint64_t(0);guest->cut=false;guest->wholeArea=true;
+            s_fullCompositeGuest=nullptr;
+            ++s_stateEpoch;
+        }
+        bool PromoteFullComposite(RenderTarget* guest,uint32_t ow,uint32_t oh)
+        {
+            if(!FullCompositeEnabled()||!guest||guest->depth||guest->cube||guest->pitch!=1280||
+               guest->guestWidth!=1280||guest->guestHeight<720||guest->vkFormat!=VK_FORMAT_R8G8B8A8_UNORM||
+               guest->width>=ow||guest->scale.y.Size(720)>=oh) return false;
+            VkFormatProperties fp{};vkGetPhysicalDeviceFormatProperties(s_vk->physical,guest->vkFormat,&fp);
+            constexpr VkFormatFeatureFlags needed=VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FORMAT_FEATURE_BLIT_DST_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+            if((fp.optimalTilingFeatures&needed)!=needed) return false;
+            if(s_fullCompositeGuest) FinishFullComposite();
+            FlushPendingClears(guest);EndPass();Begin();FullBarrier();
+            auto& rt=s_fullCompositeTarget;rt=*guest;
+            const uint32_t factor=ow==1920?3u:ow==2560?2u:3u,den=ow==1920?2u:1u;
+            rt.scale={gpu::AxisScale{factor,den},gpu::AxisScale{factor,den}};
+            rt.width=rt.scale.x.Size(rt.guestWidth);rt.height=rt.scale.y.Size(rt.guestHeight);
+            if(rt.width!=ow||rt.scale.y.Size(720)!=oh) return false;
+            auto& im=s_fullCompositeImages[{rt.width,rt.height}];
+            if(!im.view)
+            {
+                im=CreateImage(VK_IMAGE_TYPE_2D,rt.vkFormat,{rt.width,rt.height,1},1,
+                    VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                    VK_IMAGE_VIEW_TYPE_2D,VK_IMAGE_ASPECT_COLOR_BIT);
+                ToGeneral(im.image,VK_IMAGE_ASPECT_COLOR_BIT,1);
+            }
+            rt.image=im;rt.sampleView=im.view;rt.areaFrame=~uint64_t(0);rt.cut=false;rt.wholeArea=true;
+            FullBarrier();
+            CompositeBlit(guest->image,guest->width,guest->height,rt.image,rt.width,rt.height);
+            FullBarrier();++s_stateEpoch;
+            s_fullCompositeGuest=guest;s_fullCompositeFrame=s_frame;
+            if(s_frame%120==0)fprintf(stderr,"[full-composite] promoted base %u: %ux%u -> %ux%u\\n",guest->base,guest->width,guest->scale.y.Size(720),ow,oh);
+            return true;
+        }
+        void SnapshotFullComposite(uint32_t base,uint32_t bytes,uint32_t endian,uint32_t format,bool swap)
+        {
+            EndPass();Begin();FullBarrier();
+            auto& rt=s_fullCompositeTarget;
+            uint32_t w=rt.width,h=rt.scale.y.Size(720);
+            auto& image=s_fullCompositeSnapshots[{w,h}];
+            if(!image.view)
+            {
+                image=CreateImage(VK_IMAGE_TYPE_2D,VK_FORMAT_R8G8B8A8_UNORM,{w,h,1},1,
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,
+                    VK_IMAGE_VIEW_TYPE_2D,VK_IMAGE_ASPECT_COLOR_BIT);
+                ToGeneral(image.image,VK_IMAGE_ASPECT_COLOR_BIT,1);
+            }
+            FullBarrier();
+            VkImageCopy copy{};copy.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.dstSubresource=copy.srcSubresource;copy.extent={w,h,1};
+            vkCmdCopyImage(s_cmd,rt.image.image,VK_IMAGE_LAYOUT_GENERAL,image.image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+            FullBarrier();
+            s_fullCompositeSnapshot={image,w,h,base,bytes,endian,format,swap,s_frame,0};
+        }
+
         // Levels 2-3 (see s_passBarrier): before a draw whose vertex shader may
         // read what a resolve wrote since the last full barrier (its vertex
         // data, the indices it fetches itself: `indexBytes` from `indexBase`,
@@ -8153,6 +8241,20 @@ void main()
                 : uint32_t(destInfo.copy_dest_format);
             bool copy = copyControl.copy_command == xenos::CopyCommand::kRaw ||
                 copyControl.copy_command == xenos::CopyCommand::kConvert;
+            bool fullSnapshot=false;
+            if(source==s_fullCompositeGuest)
+            {
+                const auto [sx,sy]=TileShift();
+                if(copy&&destBase&&r.x0==0&&r.y0==0&&r.x1==1280&&r.y1==720&&sx==0&&sy==0&&
+                   destPitch.copy_dest_pitch==1280&&!destInfo.copy_dest_array&&
+                   (format==6||format==14)&&destInfo.copy_dest_exp_bias==0)
+                {
+                    auto [first,last]=ResolveExtent(r,1280,2);
+                    SnapshotFullComposite(destBase&0x1FFFFFFF,last-first,uint32_t(destInfo.copy_dest_endian),format,bool(destInfo.copy_dest_swap));
+                    fullSnapshot=true;
+                }
+                FinishFullComposite();
+            }
             if (copy && destBase != 0)
             {
                 auto [extentStart, extentEnd] = ResolveExtent(r, (destPitch.copy_dest_pitch + 31) & ~31u, ResolveBppLog2(format));
@@ -8712,6 +8814,8 @@ void main()
                                     siblings.push_back(q);
                     }
                     uint64_t written = writewatch::MarkWritten(rangeBase, rangeBytes, writewatch::Writer::kResolve, rc.destBase);
+                    if(fullSnapshot)
+                        s_fullCompositeSnapshot.sequence=writewatch::WriteSequence(rangeBase,rangeBytes);
                     if (defer)
                         s_lends.back().written = written;
                     if (directShadowResolve && !(s_exp & 2))
@@ -11561,6 +11665,12 @@ void main(){
             auto di = Reg<reg::RB_DEPTH_INFO>();
             depth = GetTarget(di.depth_base, uint32_t(di.depth_format), true, pitch);
         }
+        if(s_fullCompositeGuest && (color[0]==s_fullCompositeGuest || color[1]==s_fullCompositeGuest || color[2]==s_fullCompositeGuest || color[3]==s_fullCompositeGuest))
+        {
+            if(color[0]==s_fullCompositeGuest && !depth && !color[1] && !color[2] && !color[3] && s_fullCompositeFrame==s_frame && s_ps->hash!=gpu::bloom::kCombinePs && s_ps->hash!=gpu::bloom::kShotCombinePs)
+                color[0]=&s_fullCompositeTarget;
+            else FinishFullComposite();
+        }
         if (!depth && writeMask == 0)
             return;  // nothing visible (memexport-only draws are not supported yet)
         // NFSMW_OCCLUSION=1, an occlusion query bracket open: this draw is
@@ -12109,7 +12219,12 @@ void main(){
                                 }
                             }
                 if(liveTemporal && liveFrame==s_frame && liveMode==mode && liveView)
+                {
                     textureInfos[0].imageView=liveView;
+                    if(!depth&&!color[1]&&!color[2]&&!color[3]&&color[0]&&
+                       s_vs->hash==0x3e592c3c1a30f675ull&&PromoteFullComposite(color[0],ow,oh))
+                        color[0]=&s_fullCompositeTarget;
+                }
             }
         }
 
@@ -12685,7 +12800,7 @@ void main(){
         const bool radialCompose = s_vs->hash == 0x3e592c3c1a30f675ull &&
             (s_ps->hash == gpu::bloom::kCombinePs || s_ps->hash == gpu::bloom::kShotCombinePs) &&
             (s_vs->info.interpolatorMask & 15u) == 15u;
-        const bool hybridCompose = vectorCompose && color[0] && color[0]->width == s_vectorWidth;
+        const bool hybridCompose = vectorCompose && color[0] && (color[0]->width == s_vectorWidth || color[0]==&s_fullCompositeTarget);
         // Confirm the real pre-composite source binding and depth extent
         // before handing the texture to an external reconstruction provider.
         if (temporalTrace && radialCompose && hybridCompose && (layout.psMasks[0] & 1u) && s_frame % 120 == 0)
@@ -14269,7 +14384,14 @@ void main(){
         }
         bool scaled = pc.tiled && !showTexture[0] && s_scaled.enabled && s_scaled.scale.Exact(width, height) &&
             ScaledRangeValid(pc.base, frontBytes);
-        uint32_t outW = scaled ? s_scaled.scale.x.Size(width) : width, outH = scaled ? s_scaled.scale.y.Size(height) : height;
+        auto& snapshot=s_fullCompositeSnapshot;
+        const unsigned identity=snapshot.swap?(2u|(1u<<3)):(1u<<3)|(2u<<6);
+        const bool full=FullCompositeEnabled()&&!showTexture[0]&&between==0.f&&width==1280&&height==720&&
+            snapshot.frame==s_frame&&snapshot.base==pc.base&&snapshot.sequence&&snapshot.bytes==frontBytes&&
+            snapshot.sequence==writewatch::WriteSequence(pc.base,frontBytes)&&snapshot.endian==pc.endian&&
+            snapshot.format==pc.format&&(pc.swizzle&511u)==identity;
+        if(full) scaled=true;
+        uint32_t outW = full?snapshot.width:scaled ? s_scaled.scale.x.Size(width) : width, outH = full?snapshot.height:scaled ? s_scaled.scale.y.Size(height) : height;
         const bool b = between != 0.0f;
         Image& front = scaled ? (b ? s_frontBetweenScaled : s_frontScaled) : (b ? s_frontBetween : s_front);
         uint32_t& frontW = scaled ? (b ? s_frontBetweenScaledWidth : s_frontScaledWidth) : (b ? s_frontBetweenWidth : s_frontWidth);
@@ -14279,7 +14401,7 @@ void main(){
             // A new size: wait for any use of the old image before replacing it.
             DestroyFrontImage(front, frontW, frontH);
             front = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, { outW, outH, 1 }, 1,
-                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,  // sampled: presenter post-processing
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,  // sampled: presenter post-processing
                 VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
             Begin();
             ToGeneral(front.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
@@ -14287,7 +14409,7 @@ void main(){
             frontH = outH;
             fprintf(stderr, "[renderer] front image %ux%u (%s%s)\n", outW, outH, scaled ? "host resolution" : "1x", b ? ", in-between pictures" : "");
         }
-        if (scaled)
+        if (scaled && !full)
         {
             pc.width = outW;
             pc.height = outH;
@@ -14314,7 +14436,7 @@ void main(){
             { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &table, nullptr },
         };
         s_stateEpoch++;
-        const bool fixedFront = scaled && (s_scaled.scale.x.Texel() || s_scaled.scale.y.Texel());
+        const bool fixedFront = scaled && !full && (s_scaled.scale.x.Texel() || s_scaled.scale.y.Texel());
         if (fixedFront && !(s_frontFixedPipeline && s_frontFixedScale == s_scaled.scale))
         {
             // (A live change's old one may still be in flight: kept, not destroyed. Rare.)
@@ -14335,17 +14457,26 @@ void main(){
         VkPipelineLayout frontLayout = fixedFront ? s_frontFixedLayout : s_frontLayout;
         StepBegin(gpu::markers::Kind::Present, "the front buffer %08X (%ux%u%s) into the front image (%ux%u%s), for the presenter", pc.base, width,
             height, pc.tiled ? ", tiled" : "", outW, outH, b ? ", an in-between picture" : "");
+        if(full)
+        {
+            VkImageCopy copy{};copy.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.dstSubresource=copy.srcSubresource;copy.extent={outW,outH,1};
+            vkCmdCopyImage(s_cmd,snapshot.image.image,VK_IMAGE_LAYOUT_GENERAL,front.image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+            if(s_frame%120==0)fprintf(stderr,"[full-composite] presented %ux%u base %08X\\n",outW,outH,pc.base);
+        }
+        else
+        {
         vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fixedFront ? s_frontFixedPipeline : s_frontPipeline);
         s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, frontLayout, 0, AddSharedParts(w, 4), w);
         vkCmdPushConstants(s_cmd, frontLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(s_cmd, (outW + 7) / 8, (outH + 7) / 8, 1);
+        }
         GuardGpu(pc.base, frontBytes, false, "front buffer");
         FullBarrier();
         // UI-C: this frame's UI weights for the presenter, the accumulator
         // cleared for the next (a real picture's only; in-between pictures
         // keep none).
         VkImageView uiMaskView = VK_NULL_HANDLE;
-        if (scaled && !b && settings::GetBool(settings::Id::SharpUi) && UiMaskWanted())
+        if (scaled && !full && !b && settings::GetBool(settings::Id::SharpUi) && UiMaskWanted())
         {
             s_uiMask.armed = true;  // (the images exist from here on: the draws take the mask-writing variant)
             if (s_uiMask.live)
@@ -14544,6 +14675,7 @@ void main(){
 
     void OnSwap(uint64_t frame)
     {
+        if(s_vk) FinishFullComposite();
         HfrDrawMatchSwap(frame);  // DIAG (v0.1.5 HFR scoping)
         if (VectorDebugEnabled())
         {
