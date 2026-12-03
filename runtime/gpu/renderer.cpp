@@ -11092,7 +11092,7 @@ void main(){
             vkCmdBindPipeline(s_cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
             s_pushDescriptorSet(s_cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,5,writes);
             vkCmdPushConstants(s_cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,8,size);
-            vkCmdDispatch(s_cmd,(width+7)/8,(height+7)/8);
+            vkCmdDispatch(s_cmd,(width+7)/8,(height+7)/8,1);
             FullBarrier();
             Flush();
             bool ok=video::TestTemporalScene(imgs[0].image,imgs[0].view,imgs[1].image,imgs[1].view,imgs[2].image,imgs[2].view,width,height);
