@@ -11078,11 +11078,14 @@ void main(){
             }
             EndPass(); Begin(); FullBarrier();
             const VkFormat formats[]={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_R32_SFLOAT,VK_FORMAT_R16G16_SFLOAT};
-            static Image persistent[3]{}, output{};
-            static uint32_t pw=0,ph=0;
+            struct TemporalImages { Image inputs[3]{}; Image output{}; uint32_t w=0,h=0; };
+            static TemporalImages slots[5]{};
+            const unsigned mode=unsigned(std::clamp(settings::GetInt(settings::Id::TemporalMode),0,4));
+            auto& slot=slots[mode];
+            auto& output=slot.output;
             Image local[3]{};
-            Image* imgs=live?persistent:local;
-            if(live && pw && (pw!=width||ph!=height)) return VK_NULL_HANDLE;
+            Image* imgs=live?slot.inputs:local;
+            if(live && slot.w && (slot.w!=width||slot.h!=height)) return VK_NULL_HANDLE;
             for(uint32_t i=0;i<3;++i)
             {
                 if(imgs[i].view) continue;
@@ -11091,7 +11094,7 @@ void main(){
             }
             if(live && !output.view)
             {
-                pw=width;ph=height;
+                slot.w=width;slot.h=height;
                 output=CreateImage(VK_IMAGE_TYPE_2D,VK_FORMAT_R8G8B8A8_UNORM,{1920,1080,1},1,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_VIEW_TYPE_2D,VK_IMAGE_ASPECT_COLOR_BIT);
                 ToGeneral(output.image,VK_IMAGE_ASPECT_COLOR_BIT,1);
             }
@@ -12024,6 +12027,7 @@ void main(){
         // this draw's ring data, because the test drains the renderer queue.
         static bool sceneTestDone=false;
         static uint64_t liveFrame=~uint64_t(0);
+        static int liveMode=0;
         static VkImageView liveView=VK_NULL_HANDLE;
         const bool liveTemporal=video::TemporalLiveEnabled();
         const char* sceneTest=std::getenv("NFSMW_DLSS_SCENE_TEST");
@@ -12041,9 +12045,9 @@ void main(){
                             {
                                 if(liveTemporal)
                                 {
-                                    if(liveFrame!=s_frame)
+                                    if(liveFrame!=s_frame || liveMode!=mode)
                                     {
-                                        liveFrame=s_frame;
+                                        liveFrame=s_frame; liveMode=mode;
                                         liveView=TestSceneInputs(textureInfos[0],targetW,targetH,true);
                                     }
                                 }
@@ -12053,7 +12057,7 @@ void main(){
                                     TestSceneInputs(textureInfos[0],targetW,targetH);
                                 }
                             }
-                if(liveTemporal && liveFrame==s_frame && liveView)
+                if(liveTemporal && liveFrame==s_frame && liveMode==mode && liveView)
                     textureInfos[0].imageView=liveView;
             }
         }

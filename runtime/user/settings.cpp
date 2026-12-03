@@ -329,9 +329,9 @@ namespace settings
                   ? "How the game's picture is enlarged to the window. Bicubic is sharp, bilinear softer. FSR 1 (AMD FidelityFX Super Resolution 1) keeps curves, wires and diagonals smooth when the window is much larger than the Internal Resolution (1x on a 1440p or 4K screen), for a little more GPU time."
                   : "How the game's picture is enlarged to the screen. Bicubic is sharp, bilinear softer.",
               .env = "NFSMW_SCALING", .defaultValue = double(ScalingMode::Bicubic), .entries = kScalingEntries },
-            { .id = Id::TemporalMode, .category = Category::Graphics, .type = Type::Enum, .apply = Apply::Restart,
+            { .id = Id::TemporalMode, .category = Category::Graphics, .type = Type::Enum, .apply = Apply::Live,
               .table = "video", .key = "temporal_mode", .label = "DLSS / DLAA (Experimental)",
-              .description = "Select the requested experimental preset. Runs an isolated NGX reconstruction test at startup if the compatible add-on is installed. Gameplay continues with existing AA and upscaling. Restart required.",
+              .description = "Live experimental DLSS/DLAA on supported NVIDIA hardware with add-on installed at launch. For 1080p output use 1x internal resolution for Quality or 1.5x for DLAA. Other presets require matching input size; unsupported sizes fall back to standard rendering.",
               .env = "NFSMW_TEMPORAL_MODE", .defaultValue = 0, .entries = kTemporalModes },
             { .id = Id::AspectRatio, .category = Category::Display, .type = Type::Enum, .apply = Apply::Live,
               .table = "video", .key = "aspect_ratio", .label = "Aspect Ratio",

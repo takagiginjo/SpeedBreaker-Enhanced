@@ -4347,13 +4347,13 @@ void main()
             // Optional ABI-1 extension, called before any renderer submissions.
             // Older probe DLLs remain compatible.
             using TestFn = int (*)(VkPhysicalDevice, VkDevice, VkQueue, uint32_t, uint32_t, PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr, VkInstance);
-            if (s_ngxInitialized && requested != 0 && !std::getenv("NFSMW_DLSS_LIVE"))
+            if (s_ngxInitialized && requested != 0 && std::getenv("NFSMW_DLSS_SCENE_TEST") && !std::getenv("NFSMW_DLSS_LIVE"))
                 if (auto test = reinterpret_cast<TestFn>(GetProcAddress(s_temporalModule, "SB_TestReconstruction")))
                     test(s_physical, s_device, s_queue, s_queueFamily, uint32_t(requested), vkGetInstanceProcAddr, vkGetDeviceProcAddr, s_instance);
             fprintf(stderr, "[dlss-probe] requested mode %s; evaluation not implemented; existing upscaler retained\n", modes[requested]);
             if (FILE* f = fopen("DLSS.log", "a"))
             {
-                fprintf(f, "Requested preset: %s (probe only; no reconstruction)\n", modes[requested]);
+                fprintf(f, "Requested startup preset: %s (live settings available)\n", modes[requested]);
                 fclose(f);
             }
         }
@@ -6548,7 +6548,7 @@ void main()
     bool TemporalLiveEnabled()
     {
 #ifdef _WIN32
-        static const bool enabled=[] { const char* v=std::getenv("NFSMW_DLSS_LIVE"); return v && v[0]=='1'; }();
+        static const bool enabled=[] { const char* v=std::getenv("NFSMW_DLSS_LIVE"); return !v || v[0]!='0'; }();
         return enabled && s_ngxInitialized && s_temporalModule && settings::GetInt(settings::Id::TemporalMode)>0;
 #else
         return false;

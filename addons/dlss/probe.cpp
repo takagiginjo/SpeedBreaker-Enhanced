@@ -57,9 +57,15 @@ static int Initialize(VkInstance instance, VkPhysicalDevice physical, VkDevice d
     }
     return 1;
 }
-static NVSDK_NGX_Handle* liveFeature=nullptr;
-static NVSDK_NGX_Parameter* liveParams=nullptr;
-static void Shutdown(VkDevice device) { if(liveFeature) NVSDK_NGX_VULKAN_ReleaseFeature(liveFeature); if(liveParams) NVSDK_NGX_VULKAN_DestroyParameters(liveParams); liveFeature=nullptr; liveParams=nullptr; Log("Shutdown: 0x%08x\n", unsigned(NVSDK_NGX_VULKAN_Shutdown1(device))); }
+struct LiveSlot {
+ NVSDK_NGX_Handle* feature=nullptr;
+ NVSDK_NGX_Parameter* params=nullptr;
+ bool disabled=false;
+ uint32_t w=0,h=0;
+ uint64_t previous=0,count=0;
+};
+static LiveSlot liveSlots[5];
+static void Shutdown(VkDevice device) { for(auto& slot:liveSlots) { if(slot.feature) NVSDK_NGX_VULKAN_ReleaseFeature(slot.feature); if(slot.params) NVSDK_NGX_VULKAN_DestroyParameters(slot.params); slot={}; } Log("Shutdown: 0x%08x\n", unsigned(NVSDK_NGX_VULKAN_Shutdown1(device))); }
 extern "C" __declspec(dllexport) const SbTemporalApi* SB_GetTemporalApi(uint32_t version) {
     static const SbTemporalApi api{sizeof(SbTemporalApi), Extensions, Initialize, Shutdown};
     return version == SB_TEMPORAL_ABI ? &api : nullptr;
@@ -230,10 +236,13 @@ extern "C" __declspec(dllexport) int SB_RecordLive(VkDevice device,VkCommandBuff
  VkImage color,VkImageView cv,VkImage depth,VkImageView dv,VkImage motion,VkImageView mv,
  VkImage output,VkImageView ov,uint32_t w,uint32_t h,uint32_t mode,uint64_t frame)
 {
- static bool disabled=false; static uint32_t oldW=0,oldH=0,oldMode=0; static uint64_t previous=0, count=0;
- if(disabled || mode<1 || mode>4) return 0;
+ if(mode<1 || mode>4) return 0;
+ auto& slot=liveSlots[mode];
+ auto& liveFeature=slot.feature; auto& liveParams=slot.params;
+ auto& disabled=slot.disabled; auto& previous=slot.previous; auto& count=slot.count;
+ if(disabled) return 0;
  const auto quality=mode==1?NVSDK_NGX_PerfQuality_Value_DLAA:mode==2?NVSDK_NGX_PerfQuality_Value_MaxQuality:mode==3?NVSDK_NGX_PerfQuality_Value_Balanced:NVSDK_NGX_PerfQuality_Value_MaxPerf;
- if(liveFeature && (w!=oldW||h!=oldH||mode!=oldMode)) return 0; // immutable allocation until restart
+ if(liveFeature && (w!=slot.w||h!=slot.h)) return 0;
  if(!liveFeature)
  {
   auto r=NVSDK_NGX_VULKAN_GetCapabilityParameters(&liveParams);
@@ -246,7 +255,7 @@ extern "C" __declspec(dllexport) int SB_RecordLive(VkDevice device,VkCommandBuff
   r=NGX_VULKAN_CREATE_DLSS_EXT1(device,cmd,1,1,&liveFeature,liveParams,&cp);
   Log("Live CreateFeature: 0x%08x %ux%u -> 1920x1080\n",unsigned(r),w,h);
   if(!NVSDK_NGX_SUCCEED(r)||!liveFeature){disabled=true;return 0;}
-  oldW=w;oldH=h;oldMode=mode;
+  slot.w=w;slot.h=h;
   // Creation is recorded in this submission; evaluate beginning next frame.
   return 0;
  }
