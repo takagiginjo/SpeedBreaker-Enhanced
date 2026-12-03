@@ -34,6 +34,9 @@
 #include "hdr_output.h"
 #include "fsr1.h"
 #include "upscale.h"
+#ifdef SB_NGX_PROBE
+#include <nvsdk_ngx_vk.h>
+#endif
 #include "ui_mask_use.h"
 #include <ui/ui.h>
 #if defined(__APPLE__) && TARGET_OS_IOS
@@ -74,6 +77,28 @@ namespace video
     namespace
     {
         constexpr uint32_t FRAMES_IN_FLIGHT = 2;
+#ifdef SB_NGX_PROBE
+        bool s_ngxRequested = false, s_ngxInitialized = false;
+        unsigned int s_ngxDeviceExtCount = 0;
+        const char** s_ngxDeviceExts = nullptr;
+        bool NgxAppendExtensions(std::vector<const char*>& enabled, const std::vector<VkExtensionProperties>& available,
+            unsigned int count, const char** required)
+        {
+            for (unsigned int i = 0; i < count; ++i)
+            {
+                const char* name = required[i];
+                if (std::none_of(available.begin(), available.end(), [name](const auto& e) { return strcmp(e.extensionName, name) == 0; }))
+                {
+                    fprintf(stderr, "[dlss-probe] missing Vulkan extension %s\n", name);
+                    return false;
+                }
+            }
+            for (unsigned int i = 0; i < count; ++i)
+                if (std::none_of(enabled.begin(), enabled.end(), [&](const char* e) { return strcmp(e, required[i]) == 0; }))
+                    enabled.push_back(required[i]);
+            return true;
+        }
+#endif
 
         SDL_Window* s_window = nullptr;
         VkInstance s_instance = VK_NULL_HANDLE;
@@ -4028,6 +4053,21 @@ void main()
                     s_swapchainColorspaceExt = true;
                 }
 
+#ifdef SB_NGX_PROBE
+        const char* ngxProbe = std::getenv("NFSMW_DLSS_PROBE");
+        s_ngxRequested = ngxProbe && strcmp(ngxProbe, "1") == 0;
+        if (s_ngxRequested)
+        {
+            unsigned int instanceCount = 0;
+            const char** instanceNames = nullptr;
+            auto result = NVSDK_NGX_VULKAN_RequiredExtensions(&instanceCount, &instanceNames, &s_ngxDeviceExtCount, &s_ngxDeviceExts);
+            fprintf(stderr, "[dlss-probe] extension query: 0x%08x\n", unsigned(result));
+            s_ngxRequested = NVSDK_NGX_SUCCEED(result) && NgxAppendExtensions(exts, instanceExts, instanceCount, instanceNames);
+        }
+#else
+        if (std::getenv("NFSMW_DLSS_PROBE"))
+            fprintf(stderr, "[dlss-probe] build has no NGX SDK support\n");
+#endif
         VkApplicationInfo app{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
         app.pApplicationName = "SpeedBreaker";
         app.apiVersion = VK_API_VERSION_1_2;
@@ -4099,6 +4139,13 @@ void main()
             presentWait |= strcmp(e.extensionName, VK_KHR_PRESENT_WAIT_EXTENSION_NAME) == 0;
             hdrMetadata |= kHdrOffered && strcmp(e.extensionName, VK_EXT_HDR_METADATA_EXTENSION_NAME) == 0;
         }
+#ifdef SB_NGX_PROBE
+        if (s_ngxRequested)
+        {
+            s_ngxRequested = props.vendorID == 0x10de && NgxAppendExtensions(devExts, avail, s_ngxDeviceExtCount, s_ngxDeviceExts);
+            fprintf(stderr, "[dlss-probe] adapter %s; extension check %s\n", props.deviceName, s_ngxRequested ? "passed" : "unavailable");
+        }
+#endif
         s_hdrMetadataExt = hdrMetadata;
         if (hdrMetadata)
             devExts.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
@@ -4275,6 +4322,29 @@ void main()
         if (!Check(vkCreateDevice(s_physical, &dci, nullptr, &s_device), "vkCreateDevice"))
             return false;
         vkGetDeviceQueue(s_device, s_queueFamily, 0, &s_queue);
+#ifdef SB_NGX_PROBE
+        if (s_ngxRequested)
+        {
+            auto result = NVSDK_NGX_VULKAN_Init_with_ProjectID("f28861d3-94c8-4e61-9fab-96f723421b51",
+                NVSDK_NGX_ENGINE_TYPE_CUSTOM, "SpeedBreaker Experimental", L".", s_instance, s_physical, s_device,
+                vkGetInstanceProcAddr, vkGetDeviceProcAddr);
+            fprintf(stderr, "[dlss-probe] NGX init: 0x%08x\n", unsigned(result));
+            s_ngxInitialized = NVSDK_NGX_SUCCEED(result);
+            if (s_ngxInitialized)
+            {
+                NVSDK_NGX_Parameter* params = nullptr;
+                result = NVSDK_NGX_VULKAN_GetCapabilityParameters(&params);
+                fprintf(stderr, "[dlss-probe] capability query: 0x%08x\n", unsigned(result));
+                if (NVSDK_NGX_SUCCEED(result) && params)
+                {
+                    int available = 0;
+                    auto status = params->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &available);
+                    fprintf(stderr, "[dlss-probe] SuperSampling available=%d query=0x%08x (no evaluation yet)\n", available, unsigned(status));
+                    NVSDK_NGX_VULKAN_DestroyParameters(params);
+                }
+            }
+        }
+#endif
         if (s_hdrMetadataExt)
             s_setHdrMetadata = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(s_device, "vkSetHdrMetadataEXT"));
         if (!s_setHdrMetadata)
@@ -6536,6 +6606,13 @@ void main()
     {
         if (s_device)
             WaitIdle();
+#ifdef SB_NGX_PROBE
+        if (s_ngxInitialized)
+        {
+            NVSDK_NGX_VULKAN_Shutdown1(s_device);
+            s_ngxInitialized = false;
+        }
+#endif
         if (s_uiReady)
         {
             ui::Shutdown();
