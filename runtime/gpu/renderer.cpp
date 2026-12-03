@@ -2964,7 +2964,19 @@ float sbModernProtect(vec2 uv, uint z, uint nearZ, uint farZ)
                 * (1.0 - smoothstep(0.78, 0.815, uv.y));
     float front = smoothstep(float(nearZ)-384.0, float(nearZ)-96.0, float(z));
     float back = 1.0 - smoothstep(float(farZ)+128.0, float(farZ)+640.0, float(z));
-    return shape * front * back;
+    float car = shape * front * back;
+    float focus = float((pc.vfRedirect[2].w >> 11u) & 127u) * 0.01;
+    // Smooth forward corridor, narrower near the horizon, wider near
+    // the car, fading out below its bumper. No rectangular road patch.
+    float halfWidth = mix(0.055, 0.23, smoothstep(0.37, 0.73, uv.y)) * focus;
+    float side = 1.0 - smoothstep(halfWidth * 0.55, halfWidth + 0.065, x);
+    float longitudinal = smoothstep(0.27, 0.42, uv.y) *
+                         (1.0 - smoothstep(0.68, 0.84, uv.y));
+    float corridor = focus > 0.0 ? side * longitudinal : 0.0;
+    // Car mask's lower section must not protect a wide strip of road.
+    float narrow = 1.0 - smoothstep(0.085, 0.125, x);
+    car *= mix(1.0, narrow, smoothstep(0.63, 0.73, uv.y));
+    return max(car, corridor);
 }
 uvec2 sbModernCarDepth()
 {
@@ -11036,6 +11048,58 @@ void main()
             }
         }
 
+        // A one-shot capture deliberately synchronizes, never on the normal render path.
+        void TestSceneInputs(const VkDescriptorImageInfo& source, uint32_t width, uint32_t height)
+        {
+            static VkDescriptorSetLayout set{}; static VkPipelineLayout layout{}; static VkPipeline pipeline{};
+            if (!pipeline)
+            {
+                static const char* shader=R"(#version 460
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0) uniform sampler2D scene;
+layout(set=0,binding=1,r32ui) readonly uniform uimage2D packed;
+layout(set=0,binding=2,rgba8) writeonly uniform image2D colorOut;
+layout(set=0,binding=3,r32f) writeonly uniform image2D depthOut;
+layout(set=0,binding=4,rg16f) writeonly uniform image2D motionOut;
+layout(push_constant) uniform P {uvec2 size;} pc;
+void main(){
+ ivec2 p=ivec2(gl_GlobalInvocationID.xy); if(any(greaterThanEqual(p,ivec2(pc.size))))return;
+ uint q=imageLoad(packed,p).r; uint z=q>>16u; uint code=q&65535u;
+ vec2 mv=vec2(0);
+ if(code!=65535u&&z!=65535u) mv=-(vec2(float(code&255u),float(code>>8u))-127.0)/127.0*0.125*vec2(pc.size);
+ imageStore(colorOut,p,texelFetch(scene,p,0));
+ imageStore(depthOut,p,vec4(z==65535u?1.0:float(z)/65534.0));
+ imageStore(motionOut,p,vec4(mv,0,0));
+})";
+                VkDescriptorSetLayoutBinding b[5]{};
+                for(uint32_t i=0;i<5;++i) b[i]={i,i==0?VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+                CreateComputePipeline(shader,b,5,8,set,layout,pipeline,"");
+            }
+            EndPass(); Begin(); FullBarrier();
+            const VkFormat formats[]={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_R32_SFLOAT,VK_FORMAT_R16G16_SFLOAT};
+            Image imgs[3]{};
+            for(uint32_t i=0;i<3;++i)
+            {
+                imgs[i]=CreateImage(VK_IMAGE_TYPE_2D,formats[i],{width,height,1},1,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_VIEW_TYPE_2D,VK_IMAGE_ASPECT_COLOR_BIT);
+                ToGeneral(imgs[i].image,VK_IMAGE_ASPECT_COLOR_BIT,1);
+            }
+            FullBarrier();
+            VkDescriptorImageInfo infos[5]={source,{VK_NULL_HANDLE,s_vectorImage.view,VK_IMAGE_LAYOUT_GENERAL},
+                {VK_NULL_HANDLE,imgs[0].view,VK_IMAGE_LAYOUT_GENERAL},{VK_NULL_HANDLE,imgs[1].view,VK_IMAGE_LAYOUT_GENERAL},{VK_NULL_HANDLE,imgs[2].view,VK_IMAGE_LAYOUT_GENERAL}};
+            VkWriteDescriptorSet writes[5]{};
+            for(uint32_t i=0;i<5;++i) { writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; writes[i].dstBinding=i; writes[i].descriptorCount=1; writes[i].descriptorType=i==0?VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; writes[i].pImageInfo=&infos[i]; }
+            uint32_t size[]={width,height};
+            vkCmdBindPipeline(s_cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
+            s_pushDescriptorSet(s_cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,5,writes);
+            vkCmdPushConstants(s_cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,8,size);
+            vkCmdDispatch(s_cmd,(width+7)/8,(height+7)/8);
+            FullBarrier();
+            Flush();
+            bool ok=video::TestTemporalScene(imgs[0].image,imgs[0].view,imgs[1].image,imgs[1].view,imgs[2].image,imgs[2].view,width,height);
+            for(auto& im:imgs) DestroyImage(im);
+            if(FILE* f=fopen("TemporalInputs.log","a")) {fprintf(f,"Real scene reconstruction %ux%u: %s\n",width,height,ok?"PASS":"FAIL"); fclose(f);}
+        }
+
         struct HfrConst { uint16_t index; uint32_t v[4]; };
         struct HfrDraw { uint64_t key, vsc, psc, vb; bool rel; std::vector<HfrConst> vs; };
         // The first draw of the frame that reads VS c26 (the per-render toggle the study found): its shader and value.
@@ -11937,6 +12001,28 @@ void main()
                     ii.imageView = GetTexture(n, d == 0 ? TexDim::k2D : d == 1 ? TexDim::k3D : TexDim::kCube, ii.sampler);
             }
 
+        // One-shot opt-in game scene reconstruction. Run before allocating
+        // this draw's ring data, because the test drains the renderer queue.
+        static bool sceneTestDone=false;
+        const char* sceneTest=std::getenv("NFSMW_DLSS_SCENE_TEST");
+        if (!sceneTestDone && sceneTest && sceneTest[0]=='1' && s_frame>=1800 && vectorCompose && (layout.psMasks[0]&1u))
+        {
+            const int mode=settings::GetInt(settings::Id::TemporalMode);
+            const uint32_t targetW=mode==1?1920:mode==2?1280:mode==3?1114:960;
+            const uint32_t targetH=mode==1?1080:mode==2?720:mode==3?626:540;
+            if(mode>0 && s_vectorWidth==targetW && s_vectorHeight==targetH)
+            {
+                for(const auto& [key,t]:s_textures)
+                    if(t && t->width==targetW && t->height==targetH && t->format==VK_FORMAT_R8G8B8A8_UNORM)
+                        for(const auto& [swizzle,view]:t->views)
+                            if(!sceneTestDone && view==textureInfos[0].imageView)
+                            {
+                                sceneTestDone=true;
+                                TestSceneInputs(textureInfos[0],targetW,targetH);
+                            }
+            }
+        }
+
         // Vertex data the guest may reuse before the GPU runs this draw (its
         // fences are published early, see g_eagerWrites): small ranges are
         // copied into the ring now and the shader reads the copy (vmem);
@@ -12107,7 +12193,7 @@ void main()
         // Explicit diagnostic only: do not spend CPU on replay just because
         // a startup-only DLSS preset was selected.
         static const bool temporalTrace = [] { const char* v=std::getenv("NFSMW_TEMPORAL_TRACE"); return v && v[0]=='1'; }();
-        const bool needMotionHistory = temporalTrace || (historyView && (historyView[0] == '1' || historyView[0] == '2'));
+        const bool needMotionHistory = temporalTrace || std::getenv("NFSMW_DLSS_SCENE_TEST") || (historyView && (historyView[0] == '1' || historyView[0] == '2'));
         uint32_t historyBytes = 4096;
         if (vectorGeometry && needMotionHistory && !s_vs->info.constRelative && !s_ps->info.constRelative)
         {
@@ -12597,6 +12683,7 @@ void main()
                     pc.vfRedirect[2][3] |= (modernView ? 2u : 1u) << 8;
                     static const bool modernV2 = std::getenv("NFSMW_MODERN_V2") != nullptr;
                     if (modernV2) pc.vfRedirect[2][3] |= 1024u;
+                    pc.vfRedirect[2][3] |= uint32_t(std::clamp(settings::GetInt(settings::Id::ModernFocus),0,100)) << 11;
                 }
             }
             if (std::getenv("NFSMW_VECTOR_LOG") && s_frame % 120 == 0)

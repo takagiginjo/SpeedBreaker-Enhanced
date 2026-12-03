@@ -174,6 +174,10 @@ namespace video
 
     // nullptr when running headless.
     const VulkanContext* GetVulkan();
+    // One-shot real scene test, before stock composite and HUD.
+    bool TestTemporalScene(VkImage color, VkImageView colorView, VkImage depth, VkImageView depthView,
+        VkImage motion, VkImageView motionView, uint32_t width, uint32_t height);
+
 
     // Any thread, holding queueMutex (`queueLock`), before a vkQueueSubmit or
     // vkQueuePresentKHR: waits while the app is in the background. iOS lets

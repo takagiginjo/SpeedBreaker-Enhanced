@@ -6545,6 +6545,25 @@ void main()
         return { s_postFrames.load(), s_postAaNs.load(), s_postNs.load() };
     }
 
+    bool TestTemporalScene(VkImage color, VkImageView colorView, VkImage depth, VkImageView depthView,
+        VkImage motion, VkImageView motionView, uint32_t width, uint32_t height)
+    {
+#ifdef _WIN32
+        if (!s_ngxInitialized || !s_temporalModule) return false;
+        using Fn = int (*)(VkPhysicalDevice,VkDevice,VkQueue,uint32_t,PFN_vkGetInstanceProcAddr,PFN_vkGetDeviceProcAddr,VkInstance,
+            VkImage,VkImageView,VkImage,VkImageView,VkImage,VkImageView,uint32_t,uint32_t,uint32_t);
+        auto fn = reinterpret_cast<Fn>(GetProcAddress(s_temporalModule,"SB_TestScene"));
+        if (!fn) return false;
+        auto mode=uint32_t(std::clamp(settings::GetInt(settings::Id::TemporalMode),0,4));
+        if (!mode) return false;
+        std::unique_lock lock(s_queueMutex);
+        return fn(s_physical,s_device,s_queue,s_queueFamily,vkGetInstanceProcAddr,vkGetDeviceProcAddr,s_instance,
+            color,colorView,depth,depthView,motion,motionView,width,height,mode)!=0;
+#else
+        return false;
+#endif
+    }
+
     const VulkanContext* GetVulkan()
     {
         return s_contextReady ? &s_context : nullptr;

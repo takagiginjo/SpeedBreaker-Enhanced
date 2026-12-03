@@ -65,9 +65,9 @@ extern "C" __declspec(dllexport) const SbTemporalApi* SB_GetTemporalApi(uint32_t
 
  // Isolated startup smoke test. No game images, no modification of renderer state.
  // Host calls before the queue is shared with its renderer.
-extern "C" __declspec(dllexport) int SB_TestReconstruction(VkPhysicalDevice physical, VkDevice device,
+static int TestReconstruction(VkPhysicalDevice physical, VkDevice device,
     VkQueue queue, uint32_t family, uint32_t mode, PFN_vkGetInstanceProcAddr gipa,
-    PFN_vkGetDeviceProcAddr gdpa, VkInstance instance)
+    PFN_vkGetDeviceProcAddr gdpa, VkInstance instance, const VkImage* scene=nullptr, const VkImageView* views=nullptr, unsigned sceneW=0, unsigned sceneH=0)
 {
     if (mode < 1 || mode > 4) return 0;
     const auto quality = mode == 1 ? NVSDK_NGX_PerfQuality_Value_DLAA :
@@ -144,6 +144,7 @@ extern "C" __declspec(dllexport) int SB_TestReconstruction(VkPhysicalDevice phys
         r=NGX_DLSS_GET_OPTIMAL_SETTINGS(params,ow,oh,quality,&iw,&ih,&mx,&my,&mn,&mm,&sharp);
         Log("Feature test preset=%u %ux%u -> %ux%u settings=0x%08x\n",mode,iw,ih,ow,oh,unsigned(r));
         if(!NVSDK_NGX_SUCCEED(r)||!iw||!ih) return false;
+        if(scene && (sceneW!=iw || sceneH!=ih)) { Log("Scene test: actual %ux%u does not match preset input %ux%u; use 720p internal for Quality or 1080p for DLAA\n",sceneW,sceneH,iw,ih); return false; }
         VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pi.queueFamilyIndex=family;
         if(vkCreateCommandPool(device,&pi,nullptr,&pool)!=VK_SUCCESS) return false;
         VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO}; ai.commandPool=pool; ai.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount=1;
@@ -178,6 +179,13 @@ extern "C" __declspec(dllexport) int SB_TestReconstruction(VkPhysicalDevice phys
         for(auto& im:images) barrier(im,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
         NVSDK_NGX_Resource_VK resources[4]{};
         for(unsigned i=0;i<4;++i) resources[i]=NVSDK_NGX_Create_ImageView_Resource_VK(images[i].view,images[i].image,range,images[i].format,images[i].w,images[i].h,i==3);
+        if(scene)
+        {
+            resources[0]=NVSDK_NGX_Create_ImageView_Resource_VK(views[0],scene[0],range,VK_FORMAT_R8G8B8A8_UNORM,iw,ih,false);
+            resources[1]=NVSDK_NGX_Create_ImageView_Resource_VK(views[1],scene[1],range,VK_FORMAT_R32_SFLOAT,iw,ih,false);
+            resources[2]=NVSDK_NGX_Create_ImageView_Resource_VK(views[2],scene[2],range,VK_FORMAT_R16G16_SFLOAT,iw,ih,false);
+            Log("Evaluating actual pre-composite game color, decoded depth and motion\n");
+        }
         NVSDK_NGX_VK_DLSS_Eval_Params ep{}; ep.Feature.pInColor=&resources[0]; ep.Feature.pInOutput=&resources[3];
         ep.pInDepth=&resources[1]; ep.pInMotionVectors=&resources[2]; ep.InRenderSubrectDimensions={iw,ih}; ep.InReset=1; ep.InMVScaleX=ep.InMVScaleY=1; ep.InPreExposure=ep.InExposureScale=1;
         r=NGX_VULKAN_EVALUATE_DLSS_EXT(cmd,feature,params,&ep);
@@ -191,7 +199,7 @@ extern "C" __declspec(dllexport) int SB_TestReconstruction(VkPhysicalDevice phys
         if(vkMapMemory(device,readback.mem,0,VK_WHOLE_SIZE,0,&mapped)!=VK_SUCCESS) return false;
         auto* data=static_cast<unsigned char*>(mapped); unsigned nonzero=0;
         for(size_t i=0;i<size_t(ow)*oh;++i) if(data[4*i]||data[4*i+1]||data[4*i+2]) ++nonzero;
-        FILE* out=fopen("DLSS-test.ppm","wb");
+        FILE* out=fopen(scene?"DLSS-scene.ppm":"DLSS-test.ppm","wb");
         if(out) { fprintf(out,"P6\n%u %u\n255\n",ow,oh); for(size_t i=0;i<size_t(ow)*oh;++i) fwrite(data+4*i,1,3,out); fclose(out); }
         vkUnmapMemory(device,readback.mem);
         Log("Synthetic output: %u nonblack pixels; PPM %s\n",nonzero,out?"written":"not written");
@@ -203,6 +211,15 @@ extern "C" __declspec(dllexport) int SB_TestReconstruction(VkPhysicalDevice phys
     if(params) NVSDK_NGX_VULKAN_DestroyParameters(params);
     for(auto& im:images) { if(im.view) vkDestroyImageView(device,im.view,nullptr); if(im.image) vkDestroyImage(device,im.image,nullptr); if(im.mem) vkFreeMemory(device,im.mem,nullptr); }
     for(auto* b:{&upload,&readback}) { if(b->buffer) vkDestroyBuffer(device,b->buffer,nullptr); if(b->mem) vkFreeMemory(device,b->mem,nullptr); }
-    Log("Synthetic reconstruction test: %s (game rendering unchanged)\n",ok?"PASS":"FAIL");
+    Log("%s reconstruction test: %s (game rendering unchanged)\n",scene?"Gameplay scene":"Synthetic",ok?"PASS":"FAIL");
     return ok?1:0;
+}
+
+extern "C" __declspec(dllexport) int SB_TestReconstruction(VkPhysicalDevice physical,VkDevice device,VkQueue queue,uint32_t family,uint32_t mode,PFN_vkGetInstanceProcAddr gipa,PFN_vkGetDeviceProcAddr gdpa,VkInstance instance)
+{ return TestReconstruction(physical,device,queue,family,mode,gipa,gdpa,instance); }
+extern "C" __declspec(dllexport) int SB_TestScene(VkPhysicalDevice physical,VkDevice device,VkQueue queue,uint32_t family,PFN_vkGetInstanceProcAddr gipa,PFN_vkGetDeviceProcAddr gdpa,VkInstance instance,
+ VkImage color,VkImageView cv,VkImage depth,VkImageView dv,VkImage motion,VkImageView mv,uint32_t w,uint32_t h,uint32_t mode)
+{
+ const VkImage images[]={color,depth,motion}; const VkImageView views[]={cv,dv,mv};
+ return TestReconstruction(physical,device,queue,family,mode,gipa,gdpa,instance,images,views,w,h);
 }

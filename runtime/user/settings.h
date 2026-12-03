@@ -70,6 +70,7 @@ namespace settings
         AoView,
         ObjectShutter, // legacy hidden setting, retained for configuration compatibility
         ModernMask,
+        ModernFocus,
         MotionBlurStrength,
         EnhancedDof,
         ShadowEdges,     // the sun shadow's edges: Smooth (PCF) or Classic (gpu/shadow_auto.h ShadowEdgesSmooth)
