@@ -12119,13 +12119,16 @@ void main()
                 }
             }
         }
+        // The history prefix precedes a dynamic uniform-buffer offset. Preserve
+        // the ring's 256-byte alignment even when the packed history is tiny.
+        const uint32_t historyStride = (historyBytes + 255u) & ~255u;
         while (true)
         {
             bool uploadConstants = g_constantsDirty.load(std::memory_order_relaxed) ||
                 s_lastConstantsSubmission != s_submissionCounter || !s_recording ||
                 constLayoutVs != s_lastConstLayoutVs || constLayoutPs != s_lastConstLayoutPs;
             VkDeviceSize need = (uploadConstants ? kConstantsSize : 0) + (useIndices ? 256 + indexBytes : 0) +
-                (copyCount ? 256 + copyBytes : 0) + (previousVector ? historyBytes : 0);
+                (copyCount ? 256 + copyBytes : 0) + (previousVector ? historyStride : 0);
             if (need == 0)
                 break;
             uint64_t before = s_submissionCounter;
@@ -12136,7 +12139,7 @@ void main()
             {
                 vectorRing = uint32_t(at);
                 memcpy(s_ringHost + at, previousVector->constants.data(), historyBytes);
-                at += historyBytes;
+                at += historyStride;
                 ++s_vectorMatched;
             }
             if (uploadConstants)
