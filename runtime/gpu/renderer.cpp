@@ -2739,11 +2739,22 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                 }
                 float tapProtect = sbModernProtect(p, tap, carDepth.x, carDepth.y);
                 float boundary = max(protect, tapProtect);
-                float w = mix(mix(0.65, 1.0, sameSurface), sameSurface, boundary);
+                float w = mix(mix(0.82, 1.0, sameSurface), sameSurface, boundary);
                 w *= 1.0 - max(0.0, tapProtect-protect);
                 if (w > 0.0) { sum += texture(t2d_0, p, fetchLodBias(0u)).rgb * w; weight += w; }
             }
-            o_c0.rgb = max(vec3(0.0), o_c0.rgb + (sum / weight - center) * (1.0 - protect));
+            vec3 blurred = sum / weight;
+            if ((pc.vfRedirect[2].w & 1024u) != 0u)
+                o_c0.rgb = max(vec3(0.0), o_c0.rgb + (blurred - center) * (1.0 - protect));
+            else
+            {
+                // Estimate the scene-to-composite gain locally. Preserve additive
+                // bloom and avoid injecting unscaled raw-scene differences.
+                vec3 gain = clamp(o_c0.rgb / max(center, vec3(0.08)), vec3(0.0), vec3(1.5));
+                vec3 residual = max(vec3(0.0), o_c0.rgb - center * gain);
+                vec3 replacement = residual + blurred * gain;
+                o_c0.rgb = mix(o_c0.rgb, replacement, 1.0 - protect);
+            }
         }
     }
     // Independent residual blur, after the original radial combine.
@@ -12093,7 +12104,10 @@ void main()
         // AO needs depth, not previous-frame vertex replay. Keep layouts stable for live switching.
         // Hidden velocity diagnostic remains available for temporal reconstruction development.
         static const char* historyView = std::getenv("NFSMW_VECTOR_VIEW");
-        const bool needMotionHistory = historyView && (historyView[0] == '1' || historyView[0] == '2');
+        // Explicit diagnostic only: do not spend CPU on replay just because
+        // a startup-only DLSS preset was selected.
+        static const bool temporalTrace = [] { const char* v=std::getenv("NFSMW_TEMPORAL_TRACE"); return v && v[0]=='1'; }();
+        const bool needMotionHistory = temporalTrace || (historyView && (historyView[0] == '1' || historyView[0] == '2'));
         uint32_t historyBytes = 4096;
         if (vectorGeometry && needMotionHistory && !s_vs->info.constRelative && !s_ps->info.constRelative)
         {
@@ -12496,6 +12510,25 @@ void main()
             (s_ps->hash == gpu::bloom::kCombinePs || s_ps->hash == gpu::bloom::kShotCombinePs) &&
             (s_vs->info.interpolatorMask & 15u) == 15u;
         const bool hybridCompose = vectorCompose && color[0] && color[0]->width == s_vectorWidth;
+        // Confirm the real pre-composite source binding and depth extent
+        // before handing the texture to an external reconstruction provider.
+        if (temporalTrace && radialCompose && hybridCompose && (layout.psMasks[0] & 1u) && s_frame % 120 == 0)
+        {
+            xenos::xe_gpu_texture_fetch_t fetch;
+            memcpy(&fetch, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], sizeof(fetch));
+            const uint32_t address=(fetch.base_address << 12) & 0x1FFFFFFF;
+            if (FILE* f=fopen("TemporalInputs.log","a"))
+            {
+                fprintf(f,"frame=%llu sceneGuest=%ux%u depth=%ux%u matched=%u tracked=%zu\n",
+                    (unsigned long long)s_frame,fetch.size_2d.width+1,fetch.size_2d.height+1,s_vectorWidth,s_vectorHeight,s_vectorMatched,s_vectorCur.size());
+                for (const auto& [key,t] : s_textures)
+                    if (t && t->guestStart == address)
+                        for (const auto& [swizzle,view] : t->views)
+                            if (view == textureInfos[0].imageView)
+                                fprintf(f,"sceneHost=%ux%u format=%u scaled=%d\n",t->width,t->height,unsigned(t->format),int(t->scaled));
+                fclose(f);
+            }
+        }
         // Opt-in ordered scene draw trace; no changes to blend state or pass order.
         if (std::getenv("NFSMW_AO_TRACE") && s_frame % 120 == 0 && color[0] &&
             (color[0]->base == 0 || radialCompose || hybridCompose))
@@ -12562,6 +12595,8 @@ void main()
                     pc.flags |= 1024u; // neutralize original radial groups, preserve stock composite
                     const bool modernView = settings::GetBool(settings::Id::ModernMask);
                     pc.vfRedirect[2][3] |= (modernView ? 2u : 1u) << 8;
+                    static const bool modernV2 = std::getenv("NFSMW_MODERN_V2") != nullptr;
+                    if (modernV2) pc.vfRedirect[2][3] |= 1024u;
                 }
             }
             if (std::getenv("NFSMW_VECTOR_LOG") && s_frame % 120 == 0)
