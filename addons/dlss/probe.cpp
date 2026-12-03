@@ -64,8 +64,8 @@ struct LiveSlot {
  uint32_t w=0,h=0;
  uint64_t previous=0,count=0;
 };
-static LiveSlot liveSlots[5];
-static void Shutdown(VkDevice device) { for(auto& slot:liveSlots) { if(slot.feature) NVSDK_NGX_VULKAN_ReleaseFeature(slot.feature); if(slot.params) NVSDK_NGX_VULKAN_DestroyParameters(slot.params); slot={}; } Log("Shutdown: 0x%08x\n", unsigned(NVSDK_NGX_VULKAN_Shutdown1(device))); }
+static LiveSlot liveSlots[3][5];
+static void Shutdown(VkDevice device) { for(auto& row:liveSlots) for(auto& slot:row) { if(slot.feature) NVSDK_NGX_VULKAN_ReleaseFeature(slot.feature); if(slot.params) NVSDK_NGX_VULKAN_DestroyParameters(slot.params); slot={}; } Log("Shutdown: 0x%08x\n", unsigned(NVSDK_NGX_VULKAN_Shutdown1(device))); }
 extern "C" __declspec(dllexport) const SbTemporalApi* SB_GetTemporalApi(uint32_t version) {
     static const SbTemporalApi api{sizeof(SbTemporalApi), Extensions, Initialize, Shutdown};
     return version == SB_TEMPORAL_ABI ? &api : nullptr;
@@ -232,12 +232,28 @@ extern "C" __declspec(dllexport) int SB_TestScene(VkPhysicalDevice physical,VkDe
  return TestReconstruction(physical,device,queue,family,mode,gipa,gdpa,instance,images,views,w,h);
 }
 
-extern "C" __declspec(dllexport) int SB_RecordLiveJitter(VkDevice device,VkCommandBuffer cmd,
+extern "C" __declspec(dllexport) int SB_QueryOptimal(uint32_t mode,uint32_t ow,uint32_t oh,uint32_t* w,uint32_t* h)
+{
+ if(mode<1 || mode>4 || !w || !h) return 0;
+ const auto quality=mode==1?NVSDK_NGX_PerfQuality_Value_DLAA:mode==2?NVSDK_NGX_PerfQuality_Value_MaxQuality:mode==3?NVSDK_NGX_PerfQuality_Value_Balanced:NVSDK_NGX_PerfQuality_Value_MaxPerf;
+ NVSDK_NGX_Parameter* params=nullptr;
+ auto r=NVSDK_NGX_VULKAN_GetCapabilityParameters(&params);
+ if(!NVSDK_NGX_SUCCEED(r)||!params) return 0;
+ unsigned mx=0,my=0,mn=0,mm=0;float sharp=0;
+ r=NGX_DLSS_GET_OPTIMAL_SETTINGS(params,ow,oh,quality,w,h,&mx,&my,&mn,&mm,&sharp);
+ NVSDK_NGX_VULKAN_DestroyParameters(params);
+ Log("Optimal mode %u: %ux%u -> %ux%u (0x%08x)\n",mode,*w,*h,ow,oh,unsigned(r));
+ return NVSDK_NGX_SUCCEED(r) && *w && *h;
+}
+
+extern "C" __declspec(dllexport) int SB_RecordLiveJitterSized(VkDevice device,VkCommandBuffer cmd,
  VkImage color,VkImageView cv,VkImage depth,VkImageView dv,VkImage motion,VkImageView mv,
- VkImage output,VkImageView ov,uint32_t w,uint32_t h,uint32_t mode,uint64_t frame,float jitterX,float jitterY)
+ VkImage output,VkImageView ov,uint32_t w,uint32_t h,uint32_t mode,uint32_t ow,uint32_t oh,uint64_t frame,float jitterX,float jitterY)
 {
  if(mode<1 || mode>4) return 0;
- auto& slot=liveSlots[mode];
+ const unsigned index=ow==1920&&oh==1080?0:ow==2560&&oh==1440?1:ow==3840&&oh==2160?2:3;
+ if(index>=3) return 0;
+ auto& slot=liveSlots[index][mode];
  auto& liveFeature=slot.feature; auto& liveParams=slot.params;
  auto& disabled=slot.disabled; auto& previous=slot.previous; auto& count=slot.count;
  if(disabled) return 0;
@@ -248,12 +264,12 @@ extern "C" __declspec(dllexport) int SB_RecordLiveJitter(VkDevice device,VkComma
   auto r=NVSDK_NGX_VULKAN_GetCapabilityParameters(&liveParams);
   if(!NVSDK_NGX_SUCCEED(r)||!liveParams){disabled=true;return 0;}
   unsigned iw=0,ih=0,mx=0,my=0,mn=0,mm=0;float sharp=0;
-  r=NGX_DLSS_GET_OPTIMAL_SETTINGS(liveParams,1920,1080,quality,&iw,&ih,&mx,&my,&mn,&mm,&sharp);
+  r=NGX_DLSS_GET_OPTIMAL_SETTINGS(liveParams,ow,oh,quality,&iw,&ih,&mx,&my,&mn,&mm,&sharp);
   if(!NVSDK_NGX_SUCCEED(r)||w!=iw||h!=ih){Log("Live input mismatch %ux%u expected %ux%u\n",w,h,iw,ih);disabled=true;return 0;}
-  NVSDK_NGX_DLSS_Create_Params cp{};cp.Feature.InWidth=w;cp.Feature.InHeight=h;cp.Feature.InTargetWidth=1920;cp.Feature.InTargetHeight=1080;cp.Feature.InPerfQualityValue=quality;
+  NVSDK_NGX_DLSS_Create_Params cp{};cp.Feature.InWidth=w;cp.Feature.InHeight=h;cp.Feature.InTargetWidth=ow;cp.Feature.InTargetHeight=oh;cp.Feature.InPerfQualityValue=quality;
   cp.InFeatureCreateFlags=NVSDK_NGX_DLSS_Feature_Flags_MVLowRes|NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
   r=NGX_VULKAN_CREATE_DLSS_EXT1(device,cmd,1,1,&liveFeature,liveParams,&cp);
-  Log("Live CreateFeature: 0x%08x %ux%u -> 1920x1080\n",unsigned(r),w,h);
+  Log("Live CreateFeature: 0x%08x %ux%u -> %ux%u\n",unsigned(r),w,h,ow,oh);
   if(!NVSDK_NGX_SUCCEED(r)||!liveFeature){disabled=true;return 0;}
   slot.w=w;slot.h=h;
   // Creation is recorded in this submission; evaluate beginning next frame.
@@ -263,7 +279,7 @@ extern "C" __declspec(dllexport) int SB_RecordLiveJitter(VkDevice device,VkComma
  auto rc=NVSDK_NGX_Create_ImageView_Resource_VK(cv,color,range,VK_FORMAT_R8G8B8A8_UNORM,w,h,false);
  auto rd=NVSDK_NGX_Create_ImageView_Resource_VK(dv,depth,range,VK_FORMAT_R32_SFLOAT,w,h,false);
  auto rm=NVSDK_NGX_Create_ImageView_Resource_VK(mv,motion,range,VK_FORMAT_R16G16_SFLOAT,w,h,false);
- auto ro=NVSDK_NGX_Create_ImageView_Resource_VK(ov,output,range,VK_FORMAT_R8G8B8A8_UNORM,1920,1080,true);
+ auto ro=NVSDK_NGX_Create_ImageView_Resource_VK(ov,output,range,VK_FORMAT_R8G8B8A8_UNORM,ow,oh,true);
  NVSDK_NGX_VK_DLSS_Eval_Params ep{};ep.Feature.pInColor=&rc;ep.Feature.pInOutput=&ro;ep.pInDepth=&rd;ep.pInMotionVectors=&rm;
  ep.InJitterOffsetX=jitterX;ep.InJitterOffsetY=jitterY;
  ep.InRenderSubrectDimensions={w,h};ep.InReset=(!count||frame!=previous+1);ep.InMVScaleX=ep.InMVScaleY=1;ep.InPreExposure=ep.InExposureScale=1;

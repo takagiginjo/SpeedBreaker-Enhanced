@@ -176,8 +176,9 @@ namespace video
     const VulkanContext* GetVulkan();
     bool RecordTemporalScene(VkCommandBuffer cmd, VkImage color, VkImageView cv,
         VkImage depth, VkImageView dv, VkImage motion, VkImageView mv,
-        VkImage output, VkImageView ov, uint32_t w, uint32_t h, uint64_t frame, float jitterX, float jitterY);
+        VkImage output, VkImageView ov, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint64_t frame, float jitterX, float jitterY);
     bool TemporalLiveEnabled();
+    bool TemporalDimensions(uint32_t& w, uint32_t& h, uint32_t& ow, uint32_t& oh);
 
     // One-shot real scene test, before stock composite and HUD.
     bool TestTemporalScene(VkImage color, VkImageView colorView, VkImage depth, VkImageView depthView,

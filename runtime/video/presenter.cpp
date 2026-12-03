@@ -6557,14 +6557,37 @@ void main()
         return false;
 #endif
     }
-    bool RecordTemporalScene(VkCommandBuffer cmd,VkImage color,VkImageView cv,VkImage depth,VkImageView dv,
-        VkImage motion,VkImageView mv,VkImage output,VkImageView ov,uint32_t w,uint32_t h,uint64_t frame,float jitterX,float jitterY)
+    bool TemporalDimensions(uint32_t& w,uint32_t& h,uint32_t& ow,uint32_t& oh)
     {
 #ifdef _WIN32
         if(!TemporalLiveEnabled()) return false;
-        using Fn=int (*)(VkDevice,VkCommandBuffer,VkImage,VkImageView,VkImage,VkImageView,VkImage,VkImageView,VkImage,VkImageView,uint32_t,uint32_t,uint32_t,uint64_t,float,float);
-        auto fn=reinterpret_cast<Fn>(GetProcAddress(s_temporalModule,"SB_RecordLiveJitter"));
-        return fn && fn(s_device,cmd,color,cv,depth,dv,motion,mv,output,ov,w,h,uint32_t(settings::GetInt(settings::Id::TemporalMode)),frame,jitterX,jitterY)!=0;
+        FrameRegion(ow,oh);
+        // Limit the experiment to the three validated 16:9 output classes.
+        if(!((ow==1920&&oh==1080)||(ow==2560&&oh==1440)||(ow==3840&&oh==2160))) return false;
+        const uint32_t mode=uint32_t(settings::GetInt(settings::Id::TemporalMode));
+        struct Cached {uint32_t mode=0,ow=0,oh=0,w=0,h=0;bool ok=false;};
+        static thread_local Cached cache;
+        if(cache.mode!=mode||cache.ow!=ow||cache.oh!=oh)
+        {
+            cache={mode,ow,oh,0,0,false};
+            using Query=int (*)(uint32_t,uint32_t,uint32_t,uint32_t*,uint32_t*);
+            auto fn=reinterpret_cast<Query>(GetProcAddress(s_temporalModule,"SB_QueryOptimal"));
+            cache.ok=fn && fn(mode,ow,oh,&cache.w,&cache.h) && cache.w>=1280 && cache.h>=720 && cache.w<=3840 && cache.h<=2160;
+        }
+        w=cache.w;h=cache.h;return cache.ok;
+#else
+        return false;
+#endif
+    }
+
+    bool RecordTemporalScene(VkCommandBuffer cmd,VkImage color,VkImageView cv,VkImage depth,VkImageView dv,
+        VkImage motion,VkImageView mv,VkImage output,VkImageView ov,uint32_t w,uint32_t h,uint32_t ow,uint32_t oh,uint64_t frame,float jitterX,float jitterY)
+    {
+#ifdef _WIN32
+        if(!TemporalLiveEnabled()) return false;
+        using Fn=int (*)(VkDevice,VkCommandBuffer,VkImage,VkImageView,VkImage,VkImageView,VkImage,VkImageView,VkImage,VkImageView,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint64_t,float,float);
+        auto fn=reinterpret_cast<Fn>(GetProcAddress(s_temporalModule,"SB_RecordLiveJitterSized"));
+        return fn && fn(s_device,cmd,color,cv,depth,dv,motion,mv,output,ov,w,h,uint32_t(settings::GetInt(settings::Id::TemporalMode)),ow,oh,frame,jitterX,jitterY)!=0;
 #else
         return false;
 #endif

@@ -331,7 +331,7 @@ namespace settings
               .env = "NFSMW_SCALING", .defaultValue = double(ScalingMode::Bicubic), .entries = kScalingEntries },
             { .id = Id::TemporalMode, .category = Category::Graphics, .type = Type::Enum, .apply = Apply::Live,
               .table = "video", .key = "temporal_mode", .label = "DLSS / DLAA (Experimental)",
-              .description = "Live experimental DLSS/DLAA on supported NVIDIA hardware with add-on installed at launch. For 1080p output use 1x internal resolution for Quality or 1.5x for DLAA. Other presets require matching input size; unsupported sizes fall back to standard rendering.",
+              .description = "Live experimental DLSS/DLAA on supported NVIDIA hardware with add-on installed at launch. Automatic NGX input resolution for 1080p, 1440p and 4K outputs. Presets below the renderer's 720p minimum and other output sizes fall back to standard rendering.",
               .env = "NFSMW_TEMPORAL_MODE", .defaultValue = 0, .entries = kTemporalModes },
             { .id = Id::AspectRatio, .category = Category::Display, .type = Type::Enum, .apply = Apply::Live,
               .table = "video", .key = "aspect_ratio", .label = "Aspect Ratio",

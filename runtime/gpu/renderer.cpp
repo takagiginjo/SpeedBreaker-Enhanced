@@ -3481,11 +3481,11 @@ uvec2 sbModernCarDepth()
         {
             // The scaled EDRAM path currently supports 1x and above only.
             // Keep the user's manual setting intact for the non-temporal path.
-            if (video::TemporalLiveEnabled())
+            uint32_t iw=0,ih=0,ow=0,oh=0;
+            if(video::TemporalDimensions(iw,ih,ow,oh))
             {
-                const int mode = settings::GetInt(settings::Id::TemporalMode);
-                if (mode == 1) return { gpu::AxisScale{3,2}, gpu::AxisScale{3,2} };
-                if (mode == 2) return {};
+                auto ratio=[](uint32_t n,uint32_t d) {uint32_t a=n,b=d;while(b){uint32_t t=a%b;a=b;b=t;}return gpu::AxisScale{n/a,d/a};};
+                return {ratio(iw,1280),ratio(ih,720)};
             }
             if (setting > 0)
             {
@@ -11005,12 +11005,11 @@ void main()
         {
             static const bool enabled=[] { const char* v=std::getenv("NFSMW_DLSS_JITTER"); return !v || v[0]!='0'; }();
             if(!enabled || !video::TemporalLiveEnabled()) return {0.f,0.f};
-            const int mode=settings::GetInt(settings::Id::TemporalMode);
-            const unsigned w=mode==1?1920:mode==2?1280:mode==3?1114:960;
-            const unsigned h=mode==1?1080:mode==2?720:mode==3?626:540;
-            if(s_vectorWidth!=w || s_vectorHeight!=h) return {0.f,0.f};
+            uint32_t w=0,h=0,ow=0,oh=0;
+            if(!video::TemporalDimensions(w,h,ow,oh) || s_vectorWidth!=w || s_vectorHeight!=h) return {0.f,0.f};
             auto halton=[](unsigned i,unsigned base) { float f=1.f,r=0.f; while(i){f/=float(base);r+=f*float(i%base);i/=base;}return r; };
-            unsigned phase=unsigned(frame%16)+1;
+            const unsigned phases=std::clamp(unsigned(std::ceil(8.0*double(ow)*oh/(double(w)*h))),8u,64u);
+            unsigned phase=unsigned(frame%phases)+1;
             return {halton(phase,2)-.5f,halton(phase,3)-.5f};
         }
         bool CaptureDepthNeeded()
@@ -11118,9 +11117,12 @@ void main(){
             ++s_stateEpoch; // compute/NGX changes shared push constants and descriptor state
             const VkFormat formats[]={VK_FORMAT_R8G8B8A8_UNORM,VK_FORMAT_R32_SFLOAT,VK_FORMAT_R16G16_SFLOAT};
             struct TemporalImages { Image inputs[3]{}; Image output{}; uint32_t w=0,h=0; };
-            static TemporalImages slots[5]{};
+            static TemporalImages slots[3][5]{};
             const unsigned mode=unsigned(std::clamp(settings::GetInt(settings::Id::TemporalMode),0,4));
-            auto& slot=slots[mode];
+            uint32_t iw=0,ih=0,ow=1920,oh=1080;
+            if(live && (!video::TemporalDimensions(iw,ih,ow,oh)||iw!=width||ih!=height)) return VK_NULL_HANDLE;
+            const unsigned outputIndex=ow==3840?2:ow==2560?1:0;
+            auto& slot=slots[outputIndex][mode];
             auto& output=slot.output;
             Image local[3]{};
             Image* imgs=live?slot.inputs:local;
@@ -11134,7 +11136,7 @@ void main(){
             if(live && !output.view)
             {
                 slot.w=width;slot.h=height;
-                output=CreateImage(VK_IMAGE_TYPE_2D,VK_FORMAT_R8G8B8A8_UNORM,{1920,1080,1},1,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_VIEW_TYPE_2D,VK_IMAGE_ASPECT_COLOR_BIT);
+                output=CreateImage(VK_IMAGE_TYPE_2D,VK_FORMAT_R8G8B8A8_UNORM,{ow,oh,1},1,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_VIEW_TYPE_2D,VK_IMAGE_ASPECT_COLOR_BIT);
                 ToGeneral(output.image,VK_IMAGE_ASPECT_COLOR_BIT,1);
             }
             FullBarrier();
@@ -11150,7 +11152,7 @@ void main(){
             FullBarrier();
             if(live)
             {
-                bool ok=video::RecordTemporalScene(s_cmd,imgs[0].image,imgs[0].view,imgs[1].image,imgs[1].view,imgs[2].image,imgs[2].view,output.image,output.view,width,height,s_frame,TemporalJitter(s_frame)[0],TemporalJitter(s_frame)[1]);
+                bool ok=video::RecordTemporalScene(s_cmd,imgs[0].image,imgs[0].view,imgs[1].image,imgs[1].view,imgs[2].image,imgs[2].view,output.image,output.view,width,height,ow,oh,s_frame,TemporalJitter(s_frame)[0],TemporalJitter(s_frame)[1]);
                 FullBarrier();
                 return ok?output.view:VK_NULL_HANDLE;
             }
@@ -12081,9 +12083,11 @@ void main(){
         if ((liveTemporal || (!sceneTestDone && sceneTest && sceneTest[0]=='1' && s_frame>=1800)) && vectorCompose && (layout.psMasks[0]&1u))
         {
             const int mode=settings::GetInt(settings::Id::TemporalMode);
-            const uint32_t targetW=mode==1?1920:mode==2?1280:mode==3?1114:960;
-            const uint32_t targetH=mode==1?1080:mode==2?720:mode==3?626:540;
-            if(mode>0 && s_vectorWidth==targetW && s_vectorHeight==targetH)
+            uint32_t targetW=mode==1?1920:mode==2?1280:mode==3?1114:960;
+            uint32_t targetH=mode==1?1080:mode==2?720:mode==3?626:540;
+            uint32_t ow=1920,oh=1080;
+            const bool supported=!liveTemporal||video::TemporalDimensions(targetW,targetH,ow,oh);
+            if(supported && mode>0 && s_vectorWidth==targetW && s_vectorHeight==targetH)
             {
                 for(const auto& [key,t]:s_textures)
                     if(t && t->width==targetW && t->height==targetH && t->format==VK_FORMAT_R8G8B8A8_UNORM)
