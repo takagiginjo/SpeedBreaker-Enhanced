@@ -2,7 +2,7 @@ name: DLSS experiment - Windows host and add-on
 on:
   push:
     branches: ['experimental/dlss']
-    paths: ['.github/workflows/windows-experimental.yml', 'runtime/gpu/renderer.cpp', 'runtime/user/settings.cpp', 'runtime/video/**', 'addons/dlss/**']
+    paths: ['.github/workflows/windows-experimental.yml', 'runtime/gpu/renderer.cpp', 'runtime/user/settings.cpp', 'runtime/video/**']
   workflow_dispatch:
     inputs:
       export_private:
