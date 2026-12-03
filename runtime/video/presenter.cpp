@@ -34,8 +34,8 @@
 #include "hdr_output.h"
 #include "fsr1.h"
 #include "upscale.h"
-#ifdef SB_NGX_PROBE
-#include <nvsdk_ngx_vk.h>
+#ifdef _WIN32
+#include "temporal_addon.h"
 #endif
 #include "ui_mask_use.h"
 #include <ui/ui.h>
@@ -77,8 +77,10 @@ namespace video
     namespace
     {
         constexpr uint32_t FRAMES_IN_FLIGHT = 2;
-#ifdef SB_NGX_PROBE
+#ifdef _WIN32
         bool s_ngxRequested = false, s_ngxInitialized = false;
+        HMODULE s_temporalModule = nullptr;
+        const SbTemporalApi* s_temporal = nullptr;
         unsigned int s_ngxDeviceExtCount = 0;
         const char** s_ngxDeviceExts = nullptr;
         bool NgxAppendExtensions(std::vector<const char*>& enabled, const std::vector<VkExtensionProperties>& available,
@@ -4053,16 +4055,30 @@ void main()
                     s_swapchainColorspaceExt = true;
                 }
 
-#ifdef SB_NGX_PROBE
-        const char* ngxProbe = std::getenv("NFSMW_DLSS_PROBE");
-        s_ngxRequested = ngxProbe && strcmp(ngxProbe, "1") == 0;
+#ifdef _WIN32
+        // Resolve relative to the executable, never the current directory or PATH.
+        wchar_t path[32768]{};
+        DWORD len = GetModuleFileNameW(nullptr, path, DWORD(std::size(path)));
+        if (len && len < std::size(path))
+        {
+            std::wstring dll(path, len);
+            dll.resize(dll.find_last_of(L"\\/") + 1);
+            dll += L"addons\\SpeedBreaker-DLSS.dll";
+            s_temporalModule = LoadLibraryExW(dll.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            if (s_temporalModule)
+            {
+                auto getApi = reinterpret_cast<SbGetTemporalApi>(GetProcAddress(s_temporalModule, "SB_GetTemporalApi"));
+                if (getApi) s_temporal = getApi(SB_TEMPORAL_ABI);
+                if (s_temporal && s_temporal->size == sizeof(SbTemporalApi) && s_temporal->extensions && s_temporal->initialize && s_temporal->shutdown)
+                    s_ngxRequested = true;
+                else { s_temporal = nullptr; FreeLibrary(s_temporalModule); s_temporalModule = nullptr; }
+            }
+        }
         if (s_ngxRequested)
         {
             unsigned int instanceCount = 0;
             const char** instanceNames = nullptr;
-            auto result = NVSDK_NGX_VULKAN_RequiredExtensions(&instanceCount, &instanceNames, &s_ngxDeviceExtCount, &s_ngxDeviceExts);
-            fprintf(stderr, "[dlss-probe] extension query: 0x%08x\n", unsigned(result));
-            s_ngxRequested = NVSDK_NGX_SUCCEED(result) && NgxAppendExtensions(exts, instanceExts, instanceCount, instanceNames);
+            s_ngxRequested = s_temporal->extensions(&instanceCount, &instanceNames, &s_ngxDeviceExtCount, &s_ngxDeviceExts) && NgxAppendExtensions(exts, instanceExts, instanceCount, instanceNames);
         }
 #else
         if (std::getenv("NFSMW_DLSS_PROBE"))
@@ -4139,7 +4155,7 @@ void main()
             presentWait |= strcmp(e.extensionName, VK_KHR_PRESENT_WAIT_EXTENSION_NAME) == 0;
             hdrMetadata |= kHdrOffered && strcmp(e.extensionName, VK_EXT_HDR_METADATA_EXTENSION_NAME) == 0;
         }
-#ifdef SB_NGX_PROBE
+#ifdef _WIN32
         if (s_ngxRequested)
         {
             s_ngxRequested = props.vendorID == 0x10de && NgxAppendExtensions(devExts, avail, s_ngxDeviceExtCount, s_ngxDeviceExts);
@@ -4322,27 +4338,10 @@ void main()
         if (!Check(vkCreateDevice(s_physical, &dci, nullptr, &s_device), "vkCreateDevice"))
             return false;
         vkGetDeviceQueue(s_device, s_queueFamily, 0, &s_queue);
-#ifdef SB_NGX_PROBE
+#ifdef _WIN32
         if (s_ngxRequested)
         {
-            auto result = NVSDK_NGX_VULKAN_Init_with_ProjectID("f28861d3-94c8-4e61-9fab-96f723421b51",
-                NVSDK_NGX_ENGINE_TYPE_CUSTOM, "SpeedBreaker Experimental", L".", s_instance, s_physical, s_device,
-                vkGetInstanceProcAddr, vkGetDeviceProcAddr);
-            fprintf(stderr, "[dlss-probe] NGX init: 0x%08x\n", unsigned(result));
-            s_ngxInitialized = NVSDK_NGX_SUCCEED(result);
-            if (s_ngxInitialized)
-            {
-                NVSDK_NGX_Parameter* params = nullptr;
-                result = NVSDK_NGX_VULKAN_GetCapabilityParameters(&params);
-                fprintf(stderr, "[dlss-probe] capability query: 0x%08x\n", unsigned(result));
-                if (NVSDK_NGX_SUCCEED(result) && params)
-                {
-                    int available = 0;
-                    auto status = params->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &available);
-                    fprintf(stderr, "[dlss-probe] SuperSampling available=%d query=0x%08x (no evaluation yet)\n", available, unsigned(status));
-                    NVSDK_NGX_VULKAN_DestroyParameters(params);
-                }
-            }
+            s_ngxInitialized = s_temporal->initialize(s_instance, s_physical, s_device, vkGetInstanceProcAddr, vkGetDeviceProcAddr);
         }
 #endif
         if (s_hdrMetadataExt)
@@ -6606,12 +6605,13 @@ void main()
     {
         if (s_device)
             WaitIdle();
-#ifdef SB_NGX_PROBE
+#ifdef _WIN32
         if (s_ngxInitialized)
         {
-            NVSDK_NGX_VULKAN_Shutdown1(s_device);
+            s_temporal->shutdown(s_device);
             s_ngxInitialized = false;
         }
+        if (s_temporalModule) { FreeLibrary(s_temporalModule); s_temporalModule = nullptr; s_temporal = nullptr; }
 #endif
         if (s_uiReady)
         {

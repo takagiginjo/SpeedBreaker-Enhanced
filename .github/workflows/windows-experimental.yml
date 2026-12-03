@@ -1,5 +1,8 @@
-name: Enhanced - Windows experimental build
+name: DLSS experiment - Windows host and add-on
 on:
+  push:
+    branches: ['experimental/dlss']
+    paths: ['.github/workflows/windows-experimental.yml']
   workflow_dispatch:
     inputs:
       export_private:
@@ -171,6 +174,17 @@ jobs:
           if (!$xr) { throw 'Recompiler executable missing' }
           & $xr.FullName config/nfsmw.toml tools/XenonRecomp/XenonUtils/ppc_context.h
           if (!(Get-ChildItem ppc -Filter *.cpp)) { throw 'No generated C++ files' }
+      - name: Fetch pinned NVIDIA SDK and build standalone probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git clone --filter=blob:none --no-checkout https://github.com/NVIDIA/DLSS.git tools/DLSS
+          git -C tools/DLSS sparse-checkout init --cone
+          git -C tools/DLSS sparse-checkout set include lib/Windows_x86_64/x64 lib/Windows_x86_64/rel
+          git -C tools/DLSS checkout 9981c6350dc58c0ce21f024fd65e31e851c31689
+          cmake -S addons/dlss -B build/dlss -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang-cl "-DSB_NGX_SDK=$env:GITHUB_WORKSPACE/tools/DLSS" "-DCMAKE_PREFIX_PATH=$env:SB_DEPS" "-DVulkan_INCLUDE_DIR=$env:SB_DEPS/include"
+          cmake --build build/dlss
       - name: Configure and link experimental executable
         shell: pwsh
         run: |
@@ -182,7 +196,7 @@ jobs:
           if (!$exe) { throw 'SpeedBreaker.exe missing' }
           Write-Host "PASS: linked executable ($($exe.Length) bytes)"
       - name: Stage private test executable
-        if: inputs.export_private && github.event.repository.private == true
+        if: (github.event_name == 'push' || inputs.export_private) && github.event.repository.private == true
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -190,13 +204,16 @@ jobs:
           if (!$exe) { throw 'Executable missing' }
           New-Item -ItemType Directory -Force private-test | Out-Null
           Copy-Item $exe.FullName private-test/SpeedBreaker.exe
+          New-Item -ItemType Directory -Force private-test/addons | Out-Null
+          Copy-Item build/dlss/SpeedBreaker-DLSS.dll private-test/addons/
+          # NVIDIA runtime is obtained separately from the official SDK; do not redistribute it here.
           Copy-Item COPYING private-test/
           Get-FileHash private-test/SpeedBreaker.exe -Algorithm SHA256 | Format-List | Out-File private-test/SHA256.txt
       - name: Upload private personal test artifact
-        if: inputs.export_private && github.event.repository.private == true
+        if: (github.event_name == 'push' || inputs.export_private) && github.event.repository.private == true
         uses: actions/upload-artifact@v4
         with:
-          name: SpeedBreaker-Enhanced-v0.2-Experimental
+          name: SpeedBreaker-DLSS-Probe-01
           path: private-test/
           if-no-files-found: error
           retention-days: 3
