@@ -47,6 +47,7 @@ namespace settings
         PresentScale,  // shown on iOS only
         AntiAliasing,
         Scaling,
+        TemporalMode,
         AspectRatio,
         Brightness,    // the game's picture (video/display_tone.h)
         DisplayGamma,  // the 360's display gamma ramp (video/display_gamma.h)
@@ -67,7 +68,8 @@ namespace settings
         AoIntensity,
         AoProtection,
         AoView,
-        ObjectShutter,
+        ObjectShutter, // legacy hidden setting, retained for configuration compatibility
+        ModernMask,
         MotionBlurStrength,
         EnhancedDof,
         ShadowEdges,     // the sun shadow's edges: Smooth (PCF) or Classic (gpu/shadow_auto.h ShadowEdgesSmooth)

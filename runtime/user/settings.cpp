@@ -188,12 +188,17 @@ namespace settings
         constexpr EnumEntry kAoProtectionTypes[] = {
             { 0, "soft", "Soft" }, { 1, "strong", "Strong" }, { 2, "complete", "Complete" },
         };
+        constexpr EnumEntry kTemporalModes[] = {
+            { 0, "off", "Off" },
+            { 1, "dlaa", "DLAA" },
+            { 2, "quality", "DLSS Quality" },
+            { 3, "balanced", "DLSS Balanced" },
+            { 4, "performance", "DLSS Performance" },
+        };
         constexpr EnumEntry kMotionBlurTypes[] = {
             { 0, "original", "Original" },
-            { 1, "vector", "Vector" },
-            { 2, "off", "Off" },
-            { 3, "hybrid", "Hybrid (Experimental)" },
             { 4, "modern", "Modern (Experimental)" },
+            { 2, "off", "Off" },
         };
 
         constexpr EnumEntry kShadowEdgesEntries[] = {
@@ -324,6 +329,10 @@ namespace settings
                   ? "How the game's picture is enlarged to the window. Bicubic is sharp, bilinear softer. FSR 1 (AMD FidelityFX Super Resolution 1) keeps curves, wires and diagonals smooth when the window is much larger than the Internal Resolution (1x on a 1440p or 4K screen), for a little more GPU time."
                   : "How the game's picture is enlarged to the screen. Bicubic is sharp, bilinear softer.",
               .env = "NFSMW_SCALING", .defaultValue = double(ScalingMode::Bicubic), .entries = kScalingEntries },
+            { .id = Id::TemporalMode, .category = Category::Graphics, .type = Type::Enum, .apply = Apply::Restart,
+              .table = "video", .key = "temporal_mode", .label = "DLSS / DLAA (Probe Only)",
+              .description = "Select the requested experimental preset. Current build logs the request; reconstruction is not yet implemented. Existing AA and upscaling remain active. Restart required.",
+              .env = "NFSMW_TEMPORAL_MODE", .defaultValue = 0, .entries = kTemporalModes },
             { .id = Id::AspectRatio, .category = Category::Display, .type = Type::Enum, .apply = Apply::Live,
               .table = "video", .key = "aspect_ratio", .label = "Aspect Ratio",
               .description = "Fill other screen shapes: a wider view on an ultrawide, a taller one on a Steam Deck or a 4:3 iPad, the HUD at 16:9. Or 16:9 with bars.",
@@ -389,7 +398,7 @@ namespace settings
               .env = "NFSMW_ENHANCED_BLOOM", .defaultValue = 0 },
             { .id = Id::MotionBlurType, .category = Category::Graphics, .type = Type::Enum, .apply = Apply::Live,
               .table = "video", .key = "motion_blur_type", .label = "Motion Blur Type",
-              .description = "Original radial blur, vector blur, off, hybrid residual blur, or Modern depth-aware radial blur. Changes live.",
+              .description = "Original radial blur, Modern depth-aware radial blur, or Off. Changes live.",
               .env = "NFSMW_MOTION_BLUR_TYPE", .defaultValue = 0, .entries = kMotionBlurTypes },
             { .id = Id::ExperimentalAo, .category = Category::Graphics, .type = Type::Bool, .apply = Apply::Live,
               .table = "video", .key = "experimental_ao", .label = "Experimental AO",
@@ -407,10 +416,14 @@ namespace settings
               .table = "video", .key = "ao_view", .label = "AO Mask View",
               .description = "White is unoccluded, dark is occluded; magenta is missing depth.",
               .env = "NFSMW_AO_VIEW", .defaultValue = 0 },
-            { .id = Id::ObjectShutter, .category = Category::Graphics, .type = Type::Int, .apply = Apply::Live,
+            { .id = Id::ObjectShutter, .category = Category::Graphics, .type = Type::Int, .apply = Apply::Live, .hidden = true,
               .table = "video", .key = "object_shutter", .label = "Object Shutter Speed",
               .description = "Hybrid residual blur only.",
               .env = "NFSMW_OBJECT_SHUTTER", .defaultValue = 50, .min = 0, .max = 200, .step = 50, .unit = "%" },
+            { .id = Id::ModernMask, .category = Category::Graphics, .type = Type::Bool, .apply = Apply::Live,
+              .table = "video", .key = "modern_mask", .label = "Modern MB Mask View",
+              .description = "Modern mode only: white protects the foreground, black allows blur, magenta indicates missing depth.",
+              .env = "NFSMW_MODERN_MASK", .defaultValue = 0 },
             { .id = Id::MotionBlurStrength, .category = Category::Graphics, .type = Type::Int, .apply = Apply::Live,
               .table = "video", .key = "motion_blur_strength", .label = "Motion Blur Strength",
               .description = "Experimental radial blur UV scaling. 100% is original; other values may affect the composite.",

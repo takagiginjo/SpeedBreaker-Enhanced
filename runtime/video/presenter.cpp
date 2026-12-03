@@ -4342,6 +4342,14 @@ void main()
         if (s_ngxRequested)
         {
             s_ngxInitialized = s_temporal->initialize(s_instance, s_physical, s_device, vkGetInstanceProcAddr, vkGetDeviceProcAddr);
+            const int requested = std::clamp(settings::GetInt(settings::Id::TemporalMode), 0, 4);
+            const char* modes[] = {"Off", "DLAA", "Quality", "Balanced", "Performance"};
+            fprintf(stderr, "[dlss-probe] requested mode %s; evaluation not implemented; existing upscaler retained\n", modes[requested]);
+            if (FILE* f = fopen("DLSS.log", "a"))
+            {
+                fprintf(f, "Requested preset: %s (probe only; no reconstruction)\n", modes[requested]);
+                fclose(f);
+            }
         }
 #endif
         if (s_hdrMetadataExt)

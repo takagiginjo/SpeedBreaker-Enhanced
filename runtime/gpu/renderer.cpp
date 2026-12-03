@@ -12073,10 +12073,9 @@ void main()
             count > 6 && ((pc.indexInfo >> 3) & 3u) == 0 &&
             (!VectorHybridEnabled() || (color[0]->width == s_vectorWidth && hostSamples == 1));
         // AO needs depth, not previous-frame vertex replay. Keep layouts stable for live switching.
-        const int historyMode = settings::GetInt(settings::Id::MotionBlurType);
+        // Hidden velocity diagnostic remains available for temporal reconstruction development.
         static const char* historyView = std::getenv("NFSMW_VECTOR_VIEW");
-        const bool needMotionHistory = historyMode == 1 || (historyMode == 3 && settings::GetInt(settings::Id::ObjectShutter) > 0) ||
-            (historyView && (historyView[0] == '1' || historyView[0] == '2'));
+        const bool needMotionHistory = historyView && (historyView[0] == '1' || historyView[0] == '2');
         uint32_t historyBytes = 4096;
         if (vectorGeometry && needMotionHistory && !s_vs->info.constRelative && !s_ps->info.constRelative)
         {
@@ -12513,7 +12512,7 @@ void main()
         const int blurMode = settings::GetInt(settings::Id::MotionBlurType);
         const char* diagnosticView = std::getenv("NFSMW_VECTOR_VIEW");
         const bool diagnostic = diagnosticView && (diagnosticView[0] == '1' || diagnosticView[0] == '2');
-        const bool vectorOnly = blurMode == 1 || diagnostic;
+        const bool vectorOnly = diagnostic;
         if ((vectorOnly || blurMode == 2) && (radialCompose || hybridCompose)) pc.flags |= 1024u;
         uint32_t blurStrength = 100;
         if (radialCompose || hybridCompose)
@@ -12525,7 +12524,6 @@ void main()
             if (hybridCompose)
             {
                 if (vectorOnly) pc.flags |= 512u;
-                if (blurMode == 3 && radialCompose && !diagnostic) pc.flags |= 32768u;
                 static const char* view = std::getenv("NFSMW_VECTOR_VIEW");
                 if (view && view[0] == '1') pc.flags |= 2048u;
                 if (view && view[0] == '2') pc.flags |= 4096u;
@@ -12544,7 +12542,7 @@ void main()
                 if (blurMode == 4 && radialCompose && !diagnostic)
                 {
                     pc.flags |= 1024u; // neutralize original radial groups, preserve stock composite
-                    static const bool modernView = std::getenv("NFSMW_MODERN_MASK") != nullptr;
+                    const bool modernView = settings::GetBool(settings::Id::ModernMask);
                     pc.vfRedirect[2][3] |= (modernView ? 2u : 1u) << 8;
                 }
             }
