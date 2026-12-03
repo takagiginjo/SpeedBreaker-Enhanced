@@ -2708,6 +2708,45 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                         vectorSource.replace(out, output.size(), R"(
     o_c0 = o_color[0];
     #ifdef SB_VECTOR_COMPOSE_DEBUG
+    // Modern: replace the stock depth-mask-weighted radial contribution with
+    // a separate depth-aware radial gather. Keep the game's remaining composite.
+    uint modernMode = (pc.vfRedirect[2].w >> 8u) & 3u;
+    if (modernMode != 0u)
+    {
+        vec2 uv = i_i0.xy;
+        uint z = sbVelocityAt(uv) >> 16u;
+        // Chase-camera hypothesis: the lower central body of the car is a
+        // useful near-depth reference, not a semantic car ID.
+        uint carZ = min(sbVelocityAt(vec2(0.50, 0.68)) >> 16u,
+                        sbVelocityAt(vec2(0.50, 0.73)) >> 16u);
+        float central = (1.0 - smoothstep(0.10, 0.20, abs(uv.x - 0.5)))
+                      * smoothstep(0.48, 0.58, uv.y)
+                      * (1.0 - smoothstep(0.80, 0.93, uv.y));
+        float nearCar = carZ < 65535u && z < 65535u
+            ? 1.0 - smoothstep(96.0, 768.0, float(z) - float(carZ)) : 0.0;
+        float protect = central * nearCar;
+        vec2 delta = i_i3.zw - uv;
+        if (modernMode == 1u && protect < 0.999 && length(delta) > 0.00001)
+        {
+            vec3 center = texture(t2d_0, uv, fetchLodBias(0u)).rgb;
+            vec3 sum = center;
+            float weight = 1.0;
+            for (int k = 1; k < 32; ++k)
+            {
+                vec2 p = clamp(uv + delta * (float(k) / 31.0), vec2(0.0), vec2(1.0));
+                uint tap = sbVelocityAt(p) >> 16u;
+                float w = 0.0;
+                if (z == 65535u) w = tap == 65535u ? 1.0 : 0.0;
+                else if (tap < 65535u)
+                {
+                    float tolerance = clamp(256.0 + length(p-uv)*24576.0, 256.0, 2048.0);
+                    w = 1.0 - smoothstep(tolerance*0.5, tolerance, abs(float(tap)-float(z)));
+                }
+                if (w > 0.0) { sum += texture(t2d_0, p, fetchLodBias(0u)).rgb * w; weight += w; }
+            }
+            o_c0.rgb = max(vec3(0.0), o_c0.rgb + (sum / weight - center) * (1.0 - protect));
+        }
+    }
     // Independent residual blur, after the original radial combine.
     float sbShutter = float((pc.flags >> 26u) & 7u) * 0.5;
     if ((pc.flags & 32768u) != 0u && sbShutter > 0.0)
@@ -2814,7 +2853,7 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                 // Optical depths add; transmittances multiply. Nearest depth remains a coarse visibility gate.
                 if (coverage > 0.0)
                 {
-                    uint protection = pc.vfRedirect[2].w;
+                    uint protection = pc.vfRedirect[2].w & 3u;
                     if (protection == 2u) coverage = 1.0;
                     else
                     {
@@ -2839,6 +2878,16 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
         o_c0 = vec4(vec3((sbAoDiag == 2048u ? captured : accepted) ? 1.0 : 0.0), 1.0);
     }
     if ((pc.flags & 16u) != 0u && sbAoDiag == 0u && (sbVelocityAt(i_i0.xy) >> 16u) == 65535u) o_c0 = vec4(1,0,1,1);
+    // Show the actual foreground rejection hypothesis, after AO diagnostics.
+    if (modernMode == 2u)
+    {
+        vec2 uv = i_i0.xy;
+        uint z = sbVelocityAt(uv) >> 16u;
+        uint carZ = min(sbVelocityAt(vec2(0.50,0.68)) >> 16u, sbVelocityAt(vec2(0.50,0.73)) >> 16u);
+        float central = (1.0-smoothstep(0.10,0.20,abs(uv.x-0.5))) * smoothstep(0.48,0.58,uv.y) * (1.0-smoothstep(0.80,0.93,uv.y));
+        float nearCar = carZ < 65535u && z < 65535u ? 1.0-smoothstep(96.0,768.0,float(z)-float(carZ)) : 0.0;
+        o_c0 = z == 65535u ? vec4(1,0,1,1) : vec4(vec3(central*nearCar),1);
+    }
     if ((pc.flags & 512u) != 0u && (pc.flags & 6144u) != 0u && sbAoDiag == 0u)
     {
         uint q = sbVelocityAt(i_i0.xy);
@@ -12489,6 +12538,12 @@ void main()
                 pc.flags |= uint32_t(std::clamp(settings::GetInt(settings::Id::ObjectShutter), 0, 200) / 50) << 26;
                 pc.flags |= uint32_t(std::clamp(settings::GetInt(settings::Id::AoIntensity), 0, 200) / 50) << 29;
                 pc.vfRedirect[2][3] = uint32_t(std::clamp(settings::GetInt(settings::Id::AoProtection), 0, 2));
+                if (blurMode == 4 && radialCompose && !diagnostic)
+                {
+                    pc.flags |= 1024u; // neutralize original radial groups, preserve stock composite
+                    static const bool modernView = std::getenv("NFSMW_MODERN_MASK") != nullptr;
+                    pc.vfRedirect[2][3] |= (modernView ? 2u : 1u) << 8;
+                }
             }
             if (std::getenv("NFSMW_VECTOR_LOG") && s_frame % 120 == 0)
             {
