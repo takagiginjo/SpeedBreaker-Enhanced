@@ -2723,9 +2723,12 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
             vec3 center = texture(t2d_0, uv, fetchLodBias(0u)).rgb;
             vec3 sum = center;
             float weight = 1.0;
+            float rayLength = length(delta);
             for (int k = 1; k < 32; ++k)
             {
-                vec2 p = clamp(uv + delta * (float(k) / 31.0), vec2(0.0), vec2(1.0));
+                float t = float(k) / 31.0;
+                vec2 raw = uv + delta * t;
+                vec2 p = clamp(raw, vec2(0.0), vec2(1.0));
                 uint tap = sbVelocityAt(p) >> 16u;
                 // Permit foliage/sky silhouette integration while retaining
                 // stronger rejection close to the protected car.
@@ -2734,7 +2737,7 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                     sameSurface = z == tap ? 1.0 : 0.0;
                 else
                 {
-                    float tolerance = clamp(384.0 + length(p-uv)*32768.0, 384.0, 3072.0);
+                    float tolerance = clamp(384.0 + (all(equal(raw,p)) ? rayLength*t : length(p-uv))*32768.0, 384.0, 3072.0);
                     sameSurface = 1.0 - smoothstep(tolerance*0.5, tolerance, abs(float(tap)-float(z)));
                 }
                 float tapProtect = sbModernProtect(p, tap, carDepth.x, carDepth.y);
@@ -2959,6 +2962,7 @@ float sbModernProtect(vec2 uv, uint z, uint nearZ, uint farZ)
 {
     if (z == 65535u || nearZ == 65535u || farZ == 65535u) return 0.0;
     float x = abs(uv.x - 0.5);
+    if (x >= 0.295 || uv.y <= 0.27 || uv.y >= 0.84) return 0.0;
     float width = mix(0.075, 0.115, smoothstep(0.56, 0.69, uv.y));
     float shape = (1.0 - smoothstep(width, width + 0.035, x))
                 * smoothstep(0.49, 0.55, uv.y)
@@ -10989,9 +10993,20 @@ void main()
 
         // Match the active scene scale, not the padded EDRAM target.
         // Retain images by size so recorded/in-flight descriptors stay valid.
-        void PrepareVectorImage()
+        bool CaptureDepthNeeded()
         {
-            if (!VectorHybridEnabled()) return;
+            static const bool diagnostic=[] {
+                const char* names[]={"NFSMW_VECTOR_VIEW","NFSMW_VECTOR_DEBUG","NFSMW_TEMPORAL_TRACE","NFSMW_DLSS_SCENE_TEST","NFSMW_AO_COVERAGE_VIEW","NFSMW_AO_TRACE"};
+                for(auto name:names) { const char* v=std::getenv(name); if(v && v[0] && v[0]!='0') return true; }
+                return false;
+            }();
+            return diagnostic || video::TemporalLiveEnabled() ||
+                settings::GetInt(settings::Id::MotionBlurType)==4 ||
+                settings::GetBool(settings::Id::ExperimentalAo) || settings::GetBool(settings::Id::AoView);
+        }
+        void PrepareVectorImage(bool capture, bool ao)
+        {
+            if (!capture) { s_vectorImageWritten=false; s_vectorImageReadable=false; s_vectorImageFrame=~uint64_t(0); return; }
             const uint32_t width = uint32_t(s_renderScale.x.EdgeAt(1280));
             const uint32_t height = uint32_t(s_renderScale.y.EdgeAt(720));
             const bool resized = width != s_vectorWidth || height != s_vectorHeight;
@@ -11039,9 +11054,12 @@ void main()
                 clear.uint32[0] = 0xFFFFFFFFu;
                 VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 vkCmdClearColorImage(s_cmd, s_vectorImage.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
-                vkCmdClearColorImage(s_cmd, s_coverageImage.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
-                clear.uint32[0] = 0;
-                vkCmdClearColorImage(s_cmd, s_opacityImage.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
+                if (ao)
+                {
+                    vkCmdClearColorImage(s_cmd, s_coverageImage.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
+                    clear.uint32[0] = 0;
+                    vkCmdClearColorImage(s_cmd, s_opacityImage.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
+                }
                 FullBarrier();
                 s_vectorImageFrame = s_frame;
                 s_vectorImageWritten = false;
@@ -11981,8 +11999,16 @@ void main(){
         if (pipeline == VK_NULL_HANDLE)
             return skip(5, "pipeline creation failed");
         const TextureLayout& layout = *layoutChoice;
-        PrepareVectorImage();
-        const bool vectorCompose = VectorHybridEnabled() && s_vectorImageWritten &&
+        static uint64_t captureFrame=~uint64_t(0);
+        static bool captureDepth=false, captureAo=false;
+        if(captureFrame!=s_frame)
+        {
+            captureFrame=s_frame;
+            captureDepth=CaptureDepthNeeded();
+            captureAo=settings::GetBool(settings::Id::ExperimentalAo)||settings::GetBool(settings::Id::AoView)||std::getenv("NFSMW_AO_COVERAGE_VIEW");
+            PrepareVectorImage(captureDepth,captureAo);
+        }
+        const bool vectorCompose = captureDepth && s_vectorImageWritten &&
             (s_ps->hash == gpu::bloom::kCombinePs || s_ps->hash == gpu::bloom::kShotCombinePs);
         if (vectorCompose && !s_vectorImageReadable)
         {
@@ -12030,7 +12056,7 @@ void main(){
         static int liveMode=0;
         static VkImageView liveView=VK_NULL_HANDLE;
         const bool liveTemporal=video::TemporalLiveEnabled();
-        const char* sceneTest=std::getenv("NFSMW_DLSS_SCENE_TEST");
+        static const char* sceneTest=std::getenv("NFSMW_DLSS_SCENE_TEST");
         if ((liveTemporal || (!sceneTestDone && sceneTest && sceneTest[0]=='1' && s_frame>=1800)) && vectorCompose && (layout.psMasks[0]&1u))
         {
             const int mode=settings::GetInt(settings::Id::TemporalMode);
@@ -12222,7 +12248,7 @@ void main(){
         uint32_t vectorRing = 0;
         // Scope to opaque depth-writing scene geometry. No reflections,
         // shadow maps, HUD, full-screen quads or relative constant shaders.
-        const bool vectorGeometry = VectorDebugEnabled() && color[0] && depth && color[0]->base == 0 &&
+        const bool vectorGeometry = captureDepth && VectorDebugEnabled() && color[0] && depth && color[0]->base == 0 &&
             color[0]->pitch == 1280 && depthControl.z_enable && depthControl.z_write_enable &&
             count > 6 && ((pc.indexInfo >> 3) & 3u) == 0 &&
             (!VectorHybridEnabled() || (color[0]->width == s_vectorWidth && hostSamples == 1));
@@ -12232,7 +12258,7 @@ void main(){
         // Explicit diagnostic only: do not spend CPU on replay just because
         // a startup-only DLSS preset was selected.
         static const bool temporalTrace = [] { const char* v=std::getenv("NFSMW_TEMPORAL_TRACE"); return v && v[0]=='1'; }();
-        const bool needMotionHistory = liveTemporal || temporalTrace || std::getenv("NFSMW_DLSS_SCENE_TEST") || (historyView && (historyView[0] == '1' || historyView[0] == '2'));
+        const bool needMotionHistory = liveTemporal || temporalTrace || (sceneTest && sceneTest[0]=='1') || (historyView && (historyView[0] == '1' || historyView[0] == '2'));
         uint32_t historyBytes = 4096;
         if (vectorGeometry && needMotionHistory && !s_vs->info.constRelative && !s_ps->info.constRelative)
         {
@@ -12672,10 +12698,10 @@ void main(){
                 fclose(f);
             }
         }
-        const char* aoDiagEnv = std::getenv("NFSMW_AO_COVERAGE_VIEW");
+        static const char* aoDiagEnv = std::getenv("NFSMW_AO_COVERAGE_VIEW");
         const unsigned aoDiagMode = aoDiagEnv && aoDiagEnv[0] >= '1' && aoDiagEnv[0] <= '3' ? unsigned(aoDiagEnv[0] - '0') : 0u;
         const bool broadAoCapture = aoDiagMode != 0 && std::getenv("NFSMW_AO_COVERAGE_BROAD");
-        if (VectorHybridEnabled() && !vectorCompose && color[0] && depth &&
+        if (captureAo && captureDepth && !vectorCompose && color[0] && depth &&
             color[0]->base == 0 && color[0]->pitch == 1280 && color[0]->width == s_vectorWidth &&
             hostSamples == 1 && depthControl.z_enable && !depthControl.z_write_enable &&
             (key.colorMask & 7u) && (broadAoCapture ? key.blend[0] != ~0u : (key.blend[0] & 0x1FFF1FFFu) == 0x07060706u) &&
@@ -12686,7 +12712,7 @@ void main(){
             s_vectorImageReadable = false;
         }
         const int blurMode = settings::GetInt(settings::Id::MotionBlurType);
-        const char* diagnosticView = std::getenv("NFSMW_VECTOR_VIEW");
+        static const char* diagnosticView = std::getenv("NFSMW_VECTOR_VIEW");
         const bool diagnostic = diagnosticView && (diagnosticView[0] == '1' || diagnosticView[0] == '2');
         const bool vectorOnly = diagnostic;
         if ((vectorOnly || blurMode == 2) && (radialCompose || hybridCompose)) pc.flags |= 1024u;
@@ -13765,9 +13791,9 @@ void main(){
                 wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 wds.pImageInfo = &textureInfos[d * 32 + n];
             }
-        VkDescriptorImageInfo vectorInfo{VK_NULL_HANDLE, s_vectorImage.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo coverageInfo{VK_NULL_HANDLE, s_coverageImage.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo opacityInfo{VK_NULL_HANDLE, s_opacityImage.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo vectorInfo{VK_NULL_HANDLE, captureDepth && s_vectorImage.view ? s_vectorImage.view : s_dummyStorage.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo coverageInfo{VK_NULL_HANDLE, captureAo && s_coverageImage.view ? s_coverageImage.view : s_dummyStorage.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo opacityInfo{VK_NULL_HANDLE, captureAo && s_opacityImage.view ? s_opacityImage.view : s_dummyStorage.view, VK_IMAGE_LAYOUT_GENERAL};
         if (VectorHybridEnabled())
         {
             VkWriteDescriptorSet& wds = writes[writeCount++];
