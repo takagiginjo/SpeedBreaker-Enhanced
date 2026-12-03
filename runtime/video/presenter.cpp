@@ -4344,6 +4344,12 @@ void main()
             s_ngxInitialized = s_temporal->initialize(s_instance, s_physical, s_device, vkGetInstanceProcAddr, vkGetDeviceProcAddr);
             const int requested = std::clamp(settings::GetInt(settings::Id::TemporalMode), 0, 4);
             const char* modes[] = {"Off", "DLAA", "Quality", "Balanced", "Performance"};
+            // Optional ABI-1 extension, called before any renderer submissions.
+            // Older probe DLLs remain compatible.
+            using TestFn = int (*)(VkPhysicalDevice, VkDevice, VkQueue, uint32_t, uint32_t, PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr, VkInstance);
+            if (s_ngxInitialized && requested != 0)
+                if (auto test = reinterpret_cast<TestFn>(GetProcAddress(s_temporalModule, "SB_TestReconstruction")))
+                    test(s_physical, s_device, s_queue, s_queueFamily, uint32_t(requested), vkGetInstanceProcAddr, vkGetDeviceProcAddr, s_instance);
             fprintf(stderr, "[dlss-probe] requested mode %s; evaluation not implemented; existing upscaler retained\n", modes[requested]);
             if (FILE* f = fopen("DLSS.log", "a"))
             {
