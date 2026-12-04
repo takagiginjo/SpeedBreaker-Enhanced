@@ -2755,9 +2755,14 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                 // bloom and avoid injecting unscaled raw-scene differences.
                 const vec3 luma = vec3(0.2126,0.7152,0.0722);
                 float gain = clamp(dot(o_c0.rgb,luma)/max(dot(center,luma),0.08),0.0,1.5);
-                vec3 residual = o_c0.rgb - center * gain;
-                vec3 replacement = residual + blurred * gain;
-                o_c0.rgb = max(vec3(0.0),mix(o_c0.rgb, replacement, 1.0 - protect));
+                // Replace chroma coherently: a signed per-channel residual can
+                // cancel one channel and clip another at high-contrast edges.
+                // Retain additive luminance, not the unblurred chroma residual.
+                float residualLuma = dot(o_c0.rgb - center * gain, luma);
+                vec3 replacement = blurred * gain + vec3(residualLuma);
+                float low = min(replacement.r, min(replacement.g, replacement.b));
+                replacement += vec3(max(0.0, -low));
+                o_c0.rgb = mix(o_c0.rgb, replacement, 1.0 - protect);
             }
         }
     }
@@ -4392,7 +4397,7 @@ uvec2 sbModernCarDepth()
             CompositeBlit(guest->image,guest->width,guest->height,rt.image,rt.width,rt.height);
             FullBarrier();++s_stateEpoch;
             s_fullCompositeGuest=guest;s_fullCompositeFrame=s_frame;
-            if(s_frame%120==0)fprintf(stderr,"[full-composite] promoted base %u: %ux%u -> %ux%u\\n",guest->base,guest->width,guest->scale.y.Size(720),ow,oh);
+            if(s_frame%120==0)fprintf(stderr,"[full-composite] promoted base %u: %ux%u -> %ux%u\n",guest->base,guest->width,guest->scale.y.Size(720),ow,oh);
             return true;
         }
         void SnapshotFullComposite(uint32_t base,uint32_t bytes,uint32_t endian,uint32_t format,bool swap)
@@ -8242,7 +8247,7 @@ void main()
             bool copy = copyControl.copy_command == xenos::CopyCommand::kRaw ||
                 copyControl.copy_command == xenos::CopyCommand::kConvert;
             bool fullSnapshot=false;
-            if(source==s_fullCompositeGuest)
+            if(s_fullCompositeGuest && source==s_fullCompositeGuest)
             {
                 const auto [sx,sy]=TileShift();
                 if(copy&&destBase&&r.x0==0&&r.y0==0&&r.x1==1280&&r.y1==720&&sx==0&&sy==0&&
@@ -8252,7 +8257,9 @@ void main()
                     auto [first,last]=ResolveExtent(r,1280,2);
                     SnapshotFullComposite(destBase&0x1FFFFFFF,last-first,uint32_t(destInfo.copy_dest_endian),format,bool(destInfo.copy_dest_swap));
                     fullSnapshot=true;
+                    if(s_frame%120==0) fprintf(stderr,"[full-composite] snapshot base=%08X bytes=%u format=%u endian=%u swap=%u frame=%llu\n",s_fullCompositeSnapshot.base,s_fullCompositeSnapshot.bytes,format,unsigned(destInfo.copy_dest_endian),unsigned(destInfo.copy_dest_swap),(unsigned long long)s_frame);
                 }
+                else if(s_frame%120==0) fprintf(stderr,"[full-composite] resolve rejected copy=%d base=%08X rect=%d,%d,%d,%d shift=%d,%d pitch=%u format=%u array=%u bias=%u\n",int(copy),destBase,int(r.x0),int(r.y0),int(r.x1),int(r.y1),int(sx),int(sy),unsigned(destPitch.copy_dest_pitch),format,unsigned(destInfo.copy_dest_array),unsigned(destInfo.copy_dest_exp_bias));
                 FinishFullComposite();
             }
             if (copy && destBase != 0)
@@ -11669,7 +11676,10 @@ void main(){
         {
             if(color[0]==s_fullCompositeGuest && !depth && !color[1] && !color[2] && !color[3] && s_fullCompositeFrame==s_frame && s_ps->hash!=gpu::bloom::kCombinePs && s_ps->hash!=gpu::bloom::kShotCombinePs)
                 color[0]=&s_fullCompositeTarget;
-            else FinishFullComposite();
+            else {
+                if(s_frame%120==0) fprintf(stderr,"[full-composite] interrupted before resolve depth=%d ps=%016llX sameFrame=%d\n",int(depth!=nullptr),(unsigned long long)s_ps->hash,int(s_fullCompositeFrame==s_frame));
+                FinishFullComposite();
+            }
         }
         if (!depth && writeMask == 0)
             return;  // nothing visible (memexport-only draws are not supported yet)
@@ -14390,6 +14400,8 @@ void main(){
             snapshot.frame==s_frame&&snapshot.base==pc.base&&snapshot.sequence&&snapshot.bytes==frontBytes&&
             snapshot.sequence==writewatch::WriteSequence(pc.base,frontBytes)&&snapshot.endian==pc.endian&&
             snapshot.format==pc.format&&(pc.swizzle&511u)==identity;
+        if(FullCompositeEnabled() && s_fullCompositeFrame==s_frame && !full && between==0.f && s_frame%120==0)
+            fprintf(stderr,"[full-composite] present rejected frame=%llu snapshotFrame=%llu base=%08X/%08X bytes=%u/%u seq=%llu/%llu format=%u/%u endian=%u/%u swizzle=%u/%u size=%ux%u debug=%d\n",(unsigned long long)s_frame,(unsigned long long)snapshot.frame,pc.base,snapshot.base,frontBytes,snapshot.bytes,(unsigned long long)writewatch::WriteSequence(pc.base,frontBytes),(unsigned long long)snapshot.sequence,pc.format,snapshot.format,pc.endian,snapshot.endian,pc.swizzle&511u,identity,width,height,int(showTexture[0]!=0));
         if(full) scaled=true;
         uint32_t outW = full?snapshot.width:scaled ? s_scaled.scale.x.Size(width) : width, outH = full?snapshot.height:scaled ? s_scaled.scale.y.Size(height) : height;
         const bool b = between != 0.0f;
@@ -14461,7 +14473,7 @@ void main(){
         {
             VkImageCopy copy{};copy.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.dstSubresource=copy.srcSubresource;copy.extent={outW,outH,1};
             vkCmdCopyImage(s_cmd,snapshot.image.image,VK_IMAGE_LAYOUT_GENERAL,front.image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
-            if(s_frame%120==0)fprintf(stderr,"[full-composite] presented %ux%u base %08X\\n",outW,outH,pc.base);
+            if(s_frame%120==0)fprintf(stderr,"[full-composite] presented %ux%u base %08X\n",outW,outH,pc.base);
         }
         else
         {
