@@ -142,26 +142,31 @@ jobs:
           from pathlib import Path
           from google.oauth2 import service_account
           from google.auth.transport.requests import AuthorizedSession
+          stage = "credentials"
           try:
               credentials = service_account.Credentials.from_service_account_info(json.loads(os.environ["GDRIVE_CREDENTIALS"]), scopes=["https://www.googleapis.com/auth/drive.readonly"])
               session = AuthorizedSession(credentials)
               folder = "1PLrIoXNHbThStVR2BiJ9pZxKwo0eg6jk"
+              stage = "folder listing"
               response = session.get("https://www.googleapis.com/drive/v3/files", params={"q":f"'{folder}' in parents and name = 'default.xex' and trashed = false","fields":"nextPageToken,files(id,size)","pageSize":100}, timeout=30)
               response.raise_for_status()
               result = response.json()
               files = result.get("files", [])
               if len(files) != 1 or result.get("nextPageToken"):
-                  raise ValueError("Expected exactly one executable")
+                  raise SystemExit(f"FAIL: folder listing returned {len(files)} matching files; check folder sharing and filename")
+              stage = "file download"
               response = session.get("https://www.googleapis.com/drive/v3/files/" + files[0]["id"], params={"alt":"media"}, timeout=60)
               response.raise_for_status()
               data = response.content
+              stage = "checksum"
               if hashlib.sha256(data).hexdigest() != "aebdf3c14d1e4e4ed2c130d94bc1a0e97bd6d5bf39bdfdef33c3909c9cc4ba4c":
                   raise ValueError("Checksum mismatch")
               path = Path("game/files/default.xex")
               path.parent.mkdir(parents=True, exist_ok=True)
               path.write_bytes(data)
-          except Exception:
-              raise SystemExit("FAIL: Private Drive retrieval or checksum verification failed")
+          except Exception as exc:
+              status = getattr(getattr(exc, "response", None), "status_code", None)
+              raise SystemExit(f"FAIL: Drive {stage}: {type(exc).__name__}" + (f" HTTP {status}" if isinstance(status, int) else ""))
           print("PASS: Verified executable ready")
           PY
       - name: Generate game code locally on runner
