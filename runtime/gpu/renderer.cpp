@@ -6140,6 +6140,23 @@ void main()
         }
 
         std::unordered_map<uint64_t, VkSampler> s_samplers;
+        // Keep the original sampler cache intact; temporal material draws can
+        // select a separate, output-scale-biased sampler after texture lookup.
+        std::map<VkSampler,VkSamplerCreateInfo> s_temporalSamplerInfo;
+        std::map<std::pair<VkSampler,int>,VkSampler> s_temporalSamplers;
+        VkSampler TemporalMaterialSampler(VkSampler original,int biasSteps)
+        {
+            if(!biasSteps) return original;
+            auto it=s_temporalSamplerInfo.find(original);
+            if(it==s_temporalSamplerInfo.end()) return original;
+            auto& variant=s_temporalSamplers[{original,biasSteps}];
+            if(variant) return variant;
+            auto sci=it->second;
+            VkPhysicalDeviceProperties props{}; vkGetPhysicalDeviceProperties(s_vk->physical,&props);
+            sci.mipLodBias=std::clamp(float(biasSteps)/64.f,-props.limits.maxSamplerLodBias,props.limits.maxSamplerLodBias);
+            if(vkCreateSampler(s_dev,&sci,nullptr,&variant)!=VK_SUCCESS) return original;
+            return variant;
+        }
         bool s_loadMips = true;  // Settings > Video > Mipmaps, as applied (ApplyLiveSettings)
 
         // Anisotropic filtering on linearly filtered textures: 16x on a
@@ -6216,6 +6233,8 @@ void main()
             sci.borderColor = f.border_color == xenos::BorderColor::k_ABGR_White
                 ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
             Check(vkCreateSampler(s_dev, &sci, nullptr, &slot), "vkCreateSampler");
+            if(!baseOnly && sci.minFilter==VK_FILTER_LINEAR && uint32_t(f.format)!=22 && uint32_t(f.format)!=23)
+                s_temporalSamplerInfo.emplace(slot,sci);
             return slot;
         }
 
@@ -11168,7 +11187,10 @@ void main()
             auto halton=[](unsigned i,unsigned base) { float f=1.f,r=0.f; while(i){f/=float(base);r+=f*float(i%base);i/=base;}return r; };
             const unsigned phases=std::clamp(unsigned(std::ceil(8.0*double(ow)*oh/(double(w)*h))),8u,64u);
             unsigned phase=unsigned(frame%phases)+1;
-            return {halton(phase,2)-.5f,halton(phase,3)-.5f};
+            static const float amplitude=[] {const char* v=std::getenv("NFSMW_DLSS_JITTER_SCALE");if(!v) return 1.f;float x=float(std::atof(v));return std::isfinite(x)?std::clamp(x,0.f,1.f):1.f;}();
+            static const bool flipX=[] {const char* v=std::getenv("NFSMW_DLSS_JITTER_FLIP_X");return v&&v[0]=='1';}();
+            static const bool flipY=[] {const char* v=std::getenv("NFSMW_DLSS_JITTER_FLIP_Y");return v&&v[0]=='1';}();
+            return {(halton(phase,2)-.5f)*amplitude*(flipX?-1.f:1.f),(halton(phase,3)-.5f)*amplitude*(flipY?-1.f:1.f)};
         }
         bool CaptureDepthNeeded()
         {
@@ -11257,10 +11279,22 @@ layout(set=0,binding=1,r32ui) readonly uniform uimage2D packed;
 layout(set=0,binding=2,rgba8) writeonly uniform image2D colorOut;
 layout(set=0,binding=3,r32f) writeonly uniform image2D depthOut;
 layout(set=0,binding=4,rg16f) writeonly uniform image2D motionOut;
-layout(push_constant) uniform P {uvec2 size;} pc;
+layout(push_constant) uniform P {uvec2 size; uint fillMissing;} pc;
 void main(){
  ivec2 p=ivec2(gl_GlobalInvocationID.xy); if(any(greaterThanEqual(p,ivec2(pc.size))))return;
  uint q=imageLoad(packed,p).r; uint z=q>>16u; uint code=q&65535u;
+ // Only fill missing vectors on known-depth pixels, from nearby geometry
+ // at comparable depth. Never replace valid vectors or borrow into sky.
+ if(pc.fillMissing!=0u && code==65535u && z!=65535u){
+  uint best=65u; int bestDist=99;
+  for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){
+   if(x==0&&y==0)continue;
+   ivec2 t=clamp(p+ivec2(x,y),ivec2(0),ivec2(pc.size)-1);
+   uint n=imageLoad(packed,t).r; uint nz=n>>16u; uint nc=n&65535u;
+   uint delta=uint(abs(int(nz)-int(z))); int dist=x*x+y*y;
+   if(nc!=65535u&&nz!=65535u&&delta<=64u&&(delta<best||(delta==best&&dist<bestDist))){best=delta;bestDist=dist;code=nc;}
+  }
+ }
  vec2 mv=vec2(0);
  if(code!=65535u&&z!=65535u) mv=-(vec2(float(code&255u),float(code>>8u))-127.0)/127.0*0.125*vec2(pc.size);
  imageStore(colorOut,p,texelFetch(scene,p,0));
@@ -11269,7 +11303,7 @@ void main(){
 })";
                 VkDescriptorSetLayoutBinding b[5]{};
                 for(uint32_t i=0;i<5;++i) b[i]={i,i==0?VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
-                CreateComputePipeline(shader,b,5,8,set,layout,pipeline,"");
+                CreateComputePipeline(shader,b,5,12,set,layout,pipeline,"");
             }
             EndPass(); Begin(); FullBarrier();
             ++s_stateEpoch; // compute/NGX changes shared push constants and descriptor state
@@ -11302,15 +11336,18 @@ void main(){
                 {VK_NULL_HANDLE,imgs[0].view,VK_IMAGE_LAYOUT_GENERAL},{VK_NULL_HANDLE,imgs[1].view,VK_IMAGE_LAYOUT_GENERAL},{VK_NULL_HANDLE,imgs[2].view,VK_IMAGE_LAYOUT_GENERAL}};
             VkWriteDescriptorSet writes[5]{};
             for(uint32_t i=0;i<5;++i) { writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}; writes[i].dstBinding=i; writes[i].descriptorCount=1; writes[i].descriptorType=i==0?VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; writes[i].pImageInfo=&infos[i]; }
-            uint32_t size[]={width,height};
+            static const bool fillMissing=[] {const char* v=std::getenv("NFSMW_DLSS_FILL_MISSING_MV");return v&&v[0]=='1';}();
+            uint32_t size[]={width,height,uint32_t(live&&fillMissing)};
             vkCmdBindPipeline(s_cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
             s_pushDescriptorSet(s_cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,5,writes);
-            vkCmdPushConstants(s_cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,8,size);
+            vkCmdPushConstants(s_cmd,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,12,size);
             vkCmdDispatch(s_cmd,(width+7)/8,(height+7)/8,1);
             FullBarrier();
             if(live)
             {
-                bool ok=video::RecordTemporalScene(s_cmd,imgs[0].image,imgs[0].view,imgs[1].image,imgs[1].view,imgs[2].image,imgs[2].view,output.image,output.view,width,height,ow,oh,s_frame,TemporalJitter(s_frame)[0],TemporalJitter(s_frame)[1]);
+                const auto jitter=TemporalJitter(s_frame);
+                if(s_frame%120==0) fprintf(stderr,"[dlss-quality] frame=%llu mode=%u input=%ux%u output=%ux%u jitter=(%.4f,%.4f)\n",(unsigned long long)s_frame,mode,width,height,ow,oh,jitter[0],jitter[1]);
+                bool ok=video::RecordTemporalScene(s_cmd,imgs[0].image,imgs[0].view,imgs[1].image,imgs[1].view,imgs[2].image,imgs[2].view,output.image,output.view,width,height,ow,oh,s_frame,jitter[0],jitter[1]);
                 FullBarrier();
                 return ok?output.view:VK_NULL_HANDLE;
             }
@@ -12242,6 +12279,18 @@ void main(){
             s_textureCache->settingsGeneration = settings::Generation();  // the anisotropy setting, in the samplers
             s_textureCache->generation++;
         }
+        // Apply output/input mip bias only to depth-tested main-scene 2D
+        // material sampling. Never alter UI, bloom, shadow, or resolve samplers.
+        int temporalBiasSteps=0;
+        if(video::TemporalLiveEnabled() && color[0] && depth && color[0]->base==0 && color[0]->pitch==1280 && depthControl.z_enable && !vectorCompose)
+        {
+            static const float factor=[] {const char* v=std::getenv("NFSMW_DLSS_MIP_BIAS"); if(!v) return 1.f; float x=float(std::atof(v)); return std::isfinite(x)?std::clamp(x,0.f,1.5f):1.f;}();
+            uint32_t iw=0,ih=0,ow=0,oh=0;
+            if(video::TemporalDimensions(iw,ih,ow,oh)&&iw&&ow&&iw<ow)
+                temporalBiasSteps=int(std::round(64.f*factor*std::log2(float(iw)/float(ow))));
+            static int lastBias=999;
+            if(lastBias!=temporalBiasSteps) {lastBias=temporalBiasSteps; fprintf(stderr,"[dlss-quality] material mip bias %.3f (%ux%u -> %ux%u)\n",float(temporalBiasSteps)/64.f,iw,ih,ow,oh);}
+        }
         VkDescriptorImageInfo textureInfos[96];
         for (uint32_t d = 0; d < 3; d++)
             for (uint32_t n = 0; n < 32; n++)
@@ -12252,6 +12301,8 @@ void main(){
                 ii = { s_sampler, s_dummy[d].view, VK_IMAGE_LAYOUT_GENERAL };
                 if (!(s_exp & 8))  // NFSMW_GPU_EXP bit 8: placeholders only (texture cost experiment)
                     ii.imageView = GetTexture(n, d == 0 ? TexDim::k2D : d == 1 ? TexDim::k3D : TexDim::kCube, ii.sampler);
+                if(d==0 && temporalBiasSteps && ((layout.psMasks[0]>>n)&1u))
+                    ii.sampler=TemporalMaterialSampler(ii.sampler,temporalBiasSteps);
             }
 
         // One-shot opt-in game scene reconstruction. Run before allocating
