@@ -145,7 +145,7 @@ jobs:
           try:
               credentials = service_account.Credentials.from_service_account_info(json.loads(os.environ["GDRIVE_CREDENTIALS"]), scopes=["https://www.googleapis.com/auth/drive.readonly"])
               session = AuthorizedSession(credentials)
-              folder = "1mkTjx4i0ddtVPl6BQOSv_r_3U-JsDlPF"
+              folder = "1PLrIoXNHbThStVR2BiJ9pZxKwo0eg6jk"
               response = session.get("https://www.googleapis.com/drive/v3/files", params={"q":f"'{folder}' in parents and name = 'default.xex' and trashed = false","fields":"nextPageToken,files(id,size)","pageSize":100}, timeout=30)
               response.raise_for_status()
               result = response.json()
