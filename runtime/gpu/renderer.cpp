@@ -2755,14 +2755,9 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                 // bloom and avoid injecting unscaled raw-scene differences.
                 const vec3 luma = vec3(0.2126,0.7152,0.0722);
                 float gain = clamp(dot(o_c0.rgb,luma)/max(dot(center,luma),0.08),0.0,1.5);
-                // Replace chroma coherently: a signed per-channel residual can
-                // cancel one channel and clip another at high-contrast edges.
-                // Retain additive luminance, not the unblurred chroma residual.
-                float residualLuma = dot(o_c0.rgb - center * gain, luma);
-                vec3 replacement = blurred * gain + vec3(residualLuma);
-                float low = min(replacement.r, min(replacement.g, replacement.b));
-                replacement += vec3(max(0.0, -low));
-                o_c0.rgb = mix(o_c0.rgb, replacement, 1.0 - protect);
+                vec3 residual = o_c0.rgb - center * gain;
+                vec3 replacement = residual + blurred * gain;
+                o_c0.rgb = max(vec3(0.0),mix(o_c0.rgb, replacement, 1.0 - protect));
             }
         }
     }
@@ -4337,6 +4332,7 @@ uvec2 sbModernCarDepth()
         // high-resolution copy for the presenter without changing EDRAM layout.
         RenderTarget s_fullCompositeTarget{};
         RenderTarget* s_fullCompositeGuest = nullptr;
+        RenderTarget* s_fullCompositeResolvedGuest = nullptr;
         uint64_t s_fullCompositeFrame = ~uint64_t(0);
         std::map<std::pair<uint32_t,uint32_t>, Image> s_fullCompositeImages, s_fullCompositeSnapshots;
         struct FullCompositeSnapshot {
@@ -4378,6 +4374,7 @@ uvec2 sbModernCarDepth()
             constexpr VkFormatFeatureFlags needed=VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FORMAT_FEATURE_BLIT_DST_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
             if((fp.optimalTilingFeatures&needed)!=needed) return false;
             if(s_fullCompositeGuest) FinishFullComposite();
+            s_fullCompositeResolvedGuest=nullptr;
             FlushPendingClears(guest);EndPass();Begin();FullBarrier();
             auto& rt=s_fullCompositeTarget;rt=*guest;
             const uint32_t factor=ow==1920?3u:ow==2560?2u:3u,den=ow==1920?2u:1u;
@@ -8247,7 +8244,9 @@ void main()
             bool copy = copyControl.copy_command == xenos::CopyCommand::kRaw ||
                 copyControl.copy_command == xenos::CopyCommand::kConvert;
             bool fullSnapshot=false;
-            if(s_fullCompositeGuest && source==s_fullCompositeGuest)
+            const bool carryComposite = s_fullCompositeResolvedGuest && source==s_fullCompositeResolvedGuest && s_fullCompositeSnapshot.frame==s_frame && s_fullCompositeSnapshot.sequence && s_fullCompositeSnapshot.sequence==writewatch::WriteSequence(s_fullCompositeSnapshot.base,s_fullCompositeSnapshot.bytes);
+            s_fullCompositeResolvedGuest=nullptr;
+            if((s_fullCompositeGuest && source==s_fullCompositeGuest) || carryComposite)
             {
                 const auto [sx,sy]=TileShift();
                 if(copy&&destBase&&r.x0==0&&r.y0==0&&r.x1==1280&&r.y1==720&&sx==0&&sy==0&&
@@ -8255,7 +8254,16 @@ void main()
                    (format==6||format==14)&&destInfo.copy_dest_exp_bias==0)
                 {
                     auto [first,last]=ResolveExtent(r,1280,2);
-                    SnapshotFullComposite(destBase&0x1FFFFFFF,last-first,uint32_t(destInfo.copy_dest_endian),format,bool(destInfo.copy_dest_swap));
+                    if(carryComposite && !s_fullCompositeGuest)
+                    {
+                        // Same unchanged EDRAM source, consecutive full resolve.
+                        auto& snap=s_fullCompositeSnapshot;
+                        snap.base=(destBase&0x1FFFFFFF)+first; snap.bytes=last-first;
+                        snap.endian=uint32_t(destInfo.copy_dest_endian); snap.format=format;
+                        snap.swap=bool(destInfo.copy_dest_swap); snap.sequence=0;
+                        if(s_frame%120==0) fprintf(stderr,"[full-composite] carried consecutive resolve to %08X\n",snap.base);
+                    }
+                    else SnapshotFullComposite((destBase&0x1FFFFFFF)+first,last-first,uint32_t(destInfo.copy_dest_endian),format,bool(destInfo.copy_dest_swap));
                     fullSnapshot=true;
                     if(s_frame%120==0) fprintf(stderr,"[full-composite] snapshot base=%08X bytes=%u format=%u endian=%u swap=%u frame=%llu\n",s_fullCompositeSnapshot.base,s_fullCompositeSnapshot.bytes,format,unsigned(destInfo.copy_dest_endian),unsigned(destInfo.copy_dest_swap),(unsigned long long)s_frame);
                 }
@@ -8822,7 +8830,11 @@ void main()
                     }
                     uint64_t written = writewatch::MarkWritten(rangeBase, rangeBytes, writewatch::Writer::kResolve, rc.destBase);
                     if(fullSnapshot)
+                    {
                         s_fullCompositeSnapshot.sequence=writewatch::WriteSequence(rangeBase,rangeBytes);
+                        if(!copyControl.color_clear_enable && !copyControl.depth_clear_enable && s_fullCompositeSnapshot.sequence)
+                            s_fullCompositeResolvedGuest=source;
+                    }
                     if (defer)
                         s_lends.back().written = written;
                     if (directShadowResolve && !(s_exp & 2))
@@ -11605,6 +11617,7 @@ void main(){
             Resolve();
             return;
         }
+        s_fullCompositeResolvedGuest=nullptr; // any non-resolve draw invalidates consecutive-source lineage
         if (edramMode != xenos::EdramMode::kColorDepth && edramMode != xenos::EdramMode::kDepthOnly)
             return;
         // Depth-only: no pixel shader runs (depth_only.h); the guest's stays
@@ -12234,6 +12247,35 @@ void main(){
                     if(!depth&&!color[1]&&!color[2]&&!color[3]&&color[0]&&
                        s_vs->hash==0x3e592c3c1a30f675ull&&PromoteFullComposite(color[0],ow,oh))
                         color[0]=&s_fullCompositeTarget;
+                }
+            }
+        }
+
+        // A later fullscreen pass may consume the intermediate resolved image.
+        // Keep guest writes authoritative and only substitute a fresh, exactly
+        // matching snapshot; never bypass the final presenter validation.
+        if(FullCompositeEnabled() && liveTemporal && !vectorCompose && !depth && hostSamples==1 &&
+           color[0] && !color[1] && !color[2] && !color[3] && count>=3 && count<=6 &&
+           s_fullCompositeSnapshot.frame==s_frame && s_fullCompositeSnapshot.sequence &&
+           s_fullCompositeSnapshot.sequence==writewatch::WriteSequence(s_fullCompositeSnapshot.base,s_fullCompositeSnapshot.bytes))
+        {
+            const auto& snap=s_fullCompositeSnapshot;
+            const unsigned identity=snap.swap?(2u|(1u<<3)):(1u<<3)|(2u<<6);
+            for(uint32_t n=0;n<32;++n)
+            {
+                if(!((layout.psMasks[0]>>n)&1u)) continue;
+                const uint32_t f[]={s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+n*6],s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+n*6+1],s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+n*6+2],s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+n*6+3]};
+                if((f[1]&0x1FFFF000u)!=snap.base) continue;
+                const bool match=(((f[0]>>22)&0x1FFu)<<5)==1280u && (f[0]>>31)==1u &&
+                    (f[2]&0x1FFFu)==1279u && ((f[2]>>13)&0x1FFFu)==719u &&
+                    (f[1]&63u)==snap.format && ((f[1]>>6)&3u)==snap.endian && ((f[3]>>1)&511u)==identity;
+                if(s_frame%120==0) fprintf(stderr,"[full-composite] consumer ps=%016llX slot=%u match=%d base=%08X\n",(unsigned long long)s_ps->hash,n,int(match),snap.base);
+                if(match && PromoteFullComposite(color[0],snap.width,snap.height))
+                {
+                    textureInfos[n].imageView=snap.image.view;
+                    color[0]=&s_fullCompositeTarget;
+                    if(s_frame%120==0) fprintf(stderr,"[full-composite] carried fullscreen consumer\n");
+                    break;
                 }
             }
         }
