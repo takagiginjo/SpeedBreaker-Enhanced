@@ -2391,6 +2391,11 @@ namespace gpu::renderer
             it[j].zw = base + (it[j].zw - base) * strength;
         }
     }
+    if ((pc.vfRedirect[2].w & 1048576u) != 0u)
+    {
+        vec2 delta = vec2(uintBitsToFloat(pc.vfRedirect[0].w),uintBitsToFloat(pc.vfRedirect[1].w));
+        for (int j=0;j<4;++j) it[j] += delta.xyxy;
+    }
 )");
                 }
                 if (VectorDebugEnabled())
@@ -4339,6 +4344,17 @@ uvec2 sbModernCarDepth()
             Image image{}; uint32_t width=0,height=0,base=0,bytes=0,endian=0,format=0;
             bool swap=false; uint64_t frame=~uint64_t(0),sequence=0;
         } s_fullCompositeSnapshot;
+        // Diagnostic presentation sources: 0 normal, 1 raw NGX output,
+        // 2 scene composite before HUD. Never change guest resolves.
+        int DlssScanlineStage()
+        {
+            static const int stage=[] {const char* v=std::getenv("NFSMW_DLSS_SCANLINE_STAGE");return v?std::clamp(std::atoi(v),0,2):0;}();
+            return stage;
+        }
+        Image s_dlssRawDiagnostic{},s_dlssPreHudDiagnostic{};
+        uint32_t s_dlssRawW=0,s_dlssRawH=0,s_dlssPreHudW=0,s_dlssPreHudH=0;
+        uint64_t s_dlssRawFrame=~uint64_t(0),s_dlssPreHudFrame=~uint64_t(0);
+        std::map<std::pair<uint32_t,uint32_t>,Image> s_dlssPreHudImages;
         bool FullCompositeEnabled()
         {
             static const bool on=[] {const char* v=std::getenv("NFSMW_DLSS_FULL_COMPOSITE");return v&&v[0]=='1';}();
@@ -4435,6 +4451,19 @@ uvec2 sbModernCarDepth()
             VkImageCopy copy{};copy.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.dstSubresource=copy.srcSubresource;copy.extent={w,h,1};
             vkCmdCopyImage(s_cmd,rt.image.image,VK_IMAGE_LAYOUT_GENERAL,image.image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
             FullBarrier();
+            if(DlssScanlineStage()==2 && s_dlssPreHudFrame!=s_frame)
+            {
+                auto& pre=s_dlssPreHudImages[{w,h}];
+                if(!pre.view)
+                {
+                    pre=CreateImage(VK_IMAGE_TYPE_2D,VK_FORMAT_R8G8B8A8_UNORM,{w,h,1},1,VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_VIEW_TYPE_2D,VK_IMAGE_ASPECT_COLOR_BIT);
+                    ToGeneral(pre.image,VK_IMAGE_ASPECT_COLOR_BIT,1);
+                }
+                FullBarrier();
+                vkCmdCopyImage(s_cmd,image.image,VK_IMAGE_LAYOUT_GENERAL,pre.image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+                FullBarrier();
+                s_dlssPreHudDiagnostic=pre;s_dlssPreHudW=w;s_dlssPreHudH=h;s_dlssPreHudFrame=s_frame;
+            }
             s_fullCompositeSnapshot={image,w,h,base,bytes,endian,format,swap,s_frame,0};
             if(DlssTraceActive()) fprintf(s_dlssFrameTrace,"%u SNAPSHOT base=%08X bytes=%u format=%u endian=%u swap=%u\n",++s_dlssTraceEvents,base,bytes,format,endian,unsigned(swap));
         }
@@ -11328,7 +11357,7 @@ void main(){
             if(live && !output.view)
             {
                 slot.w=width;slot.h=height;
-                output=CreateImage(VK_IMAGE_TYPE_2D,VK_FORMAT_R8G8B8A8_UNORM,{ow,oh,1},1,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_VIEW_TYPE_2D,VK_IMAGE_ASPECT_COLOR_BIT);
+                output=CreateImage(VK_IMAGE_TYPE_2D,VK_FORMAT_R8G8B8A8_UNORM,{ow,oh,1},1,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT,VK_IMAGE_VIEW_TYPE_2D,VK_IMAGE_ASPECT_COLOR_BIT);
                 ToGeneral(output.image,VK_IMAGE_ASPECT_COLOR_BIT,1);
             }
             FullBarrier();
@@ -11349,6 +11378,7 @@ void main(){
                 if(s_frame%120==0) fprintf(stderr,"[dlss-quality] frame=%llu mode=%u input=%ux%u output=%ux%u jitter=(%.4f,%.4f)\n",(unsigned long long)s_frame,mode,width,height,ow,oh,jitter[0],jitter[1]);
                 bool ok=video::RecordTemporalScene(s_cmd,imgs[0].image,imgs[0].view,imgs[1].image,imgs[1].view,imgs[2].image,imgs[2].view,output.image,output.view,width,height,ow,oh,s_frame,jitter[0],jitter[1]);
                 FullBarrier();
+                if(ok && DlssScanlineStage()==1) {s_dlssRawDiagnostic=output;s_dlssRawW=ow;s_dlssRawH=oh;s_dlssRawFrame=s_frame;}
                 return ok?output.view:VK_NULL_HANDLE;
             }
             Flush();
@@ -13055,6 +13085,18 @@ void main(){
             if (radialCompose && blurStrength != 100) pc.flags |= 32u;
             pc.flags |= blurStrength << 16;
         }
+        if(radialCompose && color[0]==&s_fullCompositeTarget && liveTemporal)
+        {
+            static const float align=[] {const char* v=std::getenv("NFSMW_DLSS_PIXEL_CENTER");if(!v)return 0.f;float x=float(std::atof(v));return std::isfinite(x)?std::clamp(x,-1.f,1.f):0.f;}();
+            uint32_t iw=0,ih=0,ow=0,oh=0;
+            if(align!=0.f && video::TemporalDimensions(iw,ih,ow,oh) && iw&&ih&&ow&&oh && iw<ow)
+            {
+                const float dx=align*(0.5f/float(ow)-0.5f/float(iw)),dy=align*(0.5f/float(oh)-0.5f/float(ih));
+                pc.vfRedirect[2][3]|=1048576u;
+                memcpy(&pc.vfRedirect[0][3],&dx,4);memcpy(&pc.vfRedirect[1][3],&dy,4);
+                if(s_frame%120==0)fprintf(stderr,"[dlss-scanline] pixel center offset %.7f %.7f\n",dx,dy);
+            }
+        }
         if (s_ps->hash == gpu::bloom::kShotCombinePs && settings::GetBool(settings::Id::EnhancedDof))
             pc.flags |= 64u;
         // Ultrawide (game/ultrawide): the 16:9 guest frame is stretched to the
@@ -14619,7 +14661,14 @@ void main(){
         if(full)
         {
             VkImageCopy copy{};copy.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.dstSubresource=copy.srcSubresource;copy.extent={outW,outH,1};
-            vkCmdCopyImage(s_cmd,snapshot.image.image,VK_IMAGE_LAYOUT_GENERAL,front.image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+            VkImage diagnosticSource=snapshot.image.image;
+            int stage=0;
+            if(DlssScanlineStage()==1 && s_dlssRawFrame==s_frame && s_dlssRawW==outW && s_dlssRawH==outH && s_dlssRawDiagnostic.image)
+            {diagnosticSource=s_dlssRawDiagnostic.image;stage=1;}
+            if(DlssScanlineStage()==2 && s_dlssPreHudFrame==s_frame && s_dlssPreHudW==outW && s_dlssPreHudH==outH && s_dlssPreHudDiagnostic.image)
+            {diagnosticSource=s_dlssPreHudDiagnostic.image;stage=2;}
+            vkCmdCopyImage(s_cmd,diagnosticSource,VK_IMAGE_LAYOUT_GENERAL,front.image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
+            if(s_frame%120==0 && DlssScanlineStage()) fprintf(stderr,"[dlss-scanline] requested=%d displayed=%d frame=%llu\n",DlssScanlineStage(),stage,(unsigned long long)s_frame);
             if(s_frame%120==0)fprintf(stderr,"[full-composite] presented %ux%u base %08X\n",outW,outH,pc.base);
         }
         else
