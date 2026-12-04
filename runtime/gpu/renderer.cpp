@@ -4371,7 +4371,7 @@ uvec2 sbModernCarDepth()
             r.dstOffsets[1]={int32_t(dw),int32_t(dh),1};
             vkCmdBlitImage(s_cmd,src.image,VK_IMAGE_LAYOUT_GENERAL,dst.image,VK_IMAGE_LAYOUT_GENERAL,1,&r,VK_FILTER_LINEAR);
         }
-        void FinishFullComposite()
+        void FinishFullComposite(bool retain=false)
         {
             if(!s_fullCompositeGuest) return;
             EndPass(); Begin(); FullBarrier();
@@ -4381,7 +4381,7 @@ uvec2 sbModernCarDepth()
             CompositeBlit(rt.image,rt.width,rt.height,guest->image,guest->width,guest->height);
             FullBarrier();
             guest->areaFrame=~uint64_t(0);guest->cut=false;guest->wholeArea=true;
-            s_fullCompositeGuest=nullptr;
+            if(!retain) s_fullCompositeGuest=nullptr;
             ++s_stateEpoch;
         }
         bool PromoteFullComposite(RenderTarget* guest,uint32_t ow,uint32_t oh)
@@ -8268,6 +8268,7 @@ void main()
             if(DlssTraceActive())
                 fprintf(s_dlssFrameTrace,"%u RESOLVE src=%u depth=%d pitch=%u dest=%08X destPitch=%u rect=%d,%d,%d,%d format=%u endian=%u swap=%u control=%08X clearColor=%u clearDepth=%u active=%d lineage=%d\n",++s_dlssTraceEvents,source?source->base:~0u,int(depthSource),pitch,destBase,unsigned(destPitch.copy_dest_pitch),int(r.x0),int(r.y0),int(r.x1),int(r.y1),format,unsigned(destInfo.copy_dest_endian),unsigned(destInfo.copy_dest_swap),unsigned(copyControl.value),unsigned(copyControl.color_clear_enable),unsigned(copyControl.depth_clear_enable),int(s_fullCompositeGuest&&source==s_fullCompositeGuest),int(s_fullCompositeResolvedGuest&&source==s_fullCompositeResolvedGuest));
             bool fullSnapshot=false;
+            bool retainComposite=false;
             const bool carryComposite = s_fullCompositeResolvedGuest && source==s_fullCompositeResolvedGuest && s_fullCompositeSnapshot.frame==s_frame && s_fullCompositeSnapshot.sequence && s_fullCompositeSnapshot.sequence==writewatch::WriteSequence(s_fullCompositeSnapshot.base,s_fullCompositeSnapshot.bytes);
             s_fullCompositeResolvedGuest=nullptr;
             if((s_fullCompositeGuest && source==s_fullCompositeGuest) || carryComposite)
@@ -8289,11 +8290,20 @@ void main()
                     }
                     else SnapshotFullComposite((destBase&0x1FFFFFFF)+first,last-first,uint32_t(destInfo.copy_dest_endian),format,bool(destInfo.copy_dest_swap));
                     fullSnapshot=true;
+                    // The first full resolve is a non-clearing intermediate copy.
+                    // Mirror it to guest EDRAM for normal texture reads, but keep
+                    // the output-resolution attachment alive for subsequent HUD draws.
+                    retainComposite=s_fullCompositeGuest && source==s_fullCompositeGuest &&
+                        s_fullCompositeFrame==s_frame && !copyControl.color_clear_enable && !copyControl.depth_clear_enable;
+                    if(retainComposite && s_frame%120==0) fprintf(stderr,"[full-composite] retained across intermediate resolve %08X\n",destBase);
+                    if(DlssTraceActive()) fprintf(s_dlssFrameTrace,"%u RESOLVE_LIFETIME retain=%d dest=%08X\n",++s_dlssTraceEvents,int(retainComposite),destBase);
                     if(s_frame%120==0) fprintf(stderr,"[full-composite] snapshot base=%08X bytes=%u format=%u endian=%u swap=%u frame=%llu\n",s_fullCompositeSnapshot.base,s_fullCompositeSnapshot.bytes,format,unsigned(destInfo.copy_dest_endian),unsigned(destInfo.copy_dest_swap),(unsigned long long)s_frame);
                 }
                 else if(s_frame%120==0) fprintf(stderr,"[full-composite] resolve rejected copy=%d base=%08X rect=%d,%d,%d,%d shift=%d,%d pitch=%u format=%u array=%u bias=%u\n",int(copy),destBase,int(r.x0),int(r.y0),int(r.x1),int(r.y1),int(sx),int(sy),unsigned(destPitch.copy_dest_pitch),format,unsigned(destInfo.copy_dest_array),unsigned(destInfo.copy_dest_exp_bias));
-                FinishFullComposite();
+                FinishFullComposite(retainComposite);
             }
+            else if(s_fullCompositeGuest && (copyControl.color_clear_enable || copyControl.depth_clear_enable))
+                FinishFullComposite();
             if (copy && destBase != 0)
             {
                 auto [extentStart, extentEnd] = ResolveExtent(r, (destPitch.copy_dest_pitch + 31) & ~31u, ResolveBppLog2(format));
@@ -11724,7 +11734,10 @@ void main(){
         if(s_fullCompositeGuest && (color[0]==s_fullCompositeGuest || color[1]==s_fullCompositeGuest || color[2]==s_fullCompositeGuest || color[3]==s_fullCompositeGuest))
         {
             if(color[0]==s_fullCompositeGuest && !depth && !color[1] && !color[2] && !color[3] && s_fullCompositeFrame==s_frame && s_ps->hash!=gpu::bloom::kCombinePs && s_ps->hash!=gpu::bloom::kShotCombinePs)
+            {
                 color[0]=&s_fullCompositeTarget;
+                if(DlssTraceActive()) fprintf(s_dlssFrameTrace,"%u REDIRECT ps=%016llX host=%ux%u\n",++s_dlssTraceEvents,(unsigned long long)s_ps->hash,s_fullCompositeTarget.width,s_fullCompositeTarget.height);
+            }
             else {
                 if(s_frame%120==0) fprintf(stderr,"[full-composite] interrupted before resolve depth=%d ps=%016llX sameFrame=%d\n",int(depth!=nullptr),(unsigned long long)s_ps->hash,int(s_fullCompositeFrame==s_frame));
                 FinishFullComposite();
@@ -12290,7 +12303,7 @@ void main(){
         // A later fullscreen pass may consume the intermediate resolved image.
         // Keep guest writes authoritative and only substitute a fresh, exactly
         // matching snapshot; never bypass the final presenter validation.
-        if(FullCompositeEnabled() && liveTemporal && !vectorCompose && !depth && hostSamples==1 &&
+        if(FullCompositeEnabled() && liveTemporal && !s_fullCompositeGuest && !vectorCompose && !depth && hostSamples==1 &&
            color[0] && !color[1] && !color[2] && !color[3] && count>=3 && count<=6 &&
            s_fullCompositeSnapshot.frame==s_frame && s_fullCompositeSnapshot.sequence &&
            s_fullCompositeSnapshot.sequence==writewatch::WriteSequence(s_fullCompositeSnapshot.base,s_fullCompositeSnapshot.bytes))
