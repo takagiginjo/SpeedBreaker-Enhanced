@@ -4344,6 +4344,24 @@ uvec2 sbModernCarDepth()
             static const bool on=[] {const char* v=std::getenv("NFSMW_DLSS_FULL_COMPOSITE");return v&&v[0]=='1';}();
             return on;
         }
+        // Bounded opt-in trace: sample up to 12 composite frames, one every
+        // 120 frames. Log command order without GPU readbacks or new barriers.
+        FILE* s_dlssFrameTrace=nullptr;
+        uint64_t s_dlssTraceFrame=~uint64_t(0);
+        unsigned s_dlssTraceFrames=0, s_dlssTraceEvents=0;
+        bool DlssTraceActive()
+        {
+            return s_dlssFrameTrace && s_dlssTraceFrame==s_frame && s_dlssTraceEvents<4096;
+        }
+        void BeginDlssFrameTrace(uint32_t w,uint32_t h,uint32_t ow,uint32_t oh)
+        {
+            static const bool enabled=[] {const char* v=std::getenv("NFSMW_DLSS_FRAME_TRACE");return v&&v[0]=='1';}();
+            if(!enabled||s_frame%120!=0||s_dlssTraceFrame==s_frame||s_dlssTraceFrames>=12) return;
+            if(!s_dlssFrameTrace) s_dlssFrameTrace=fopen("DLSSFrameTrace.log","w");
+            if(!s_dlssFrameTrace) return;
+            s_dlssTraceFrame=s_frame; ++s_dlssTraceFrames; s_dlssTraceEvents=0;
+            fprintf(s_dlssFrameTrace,"BEGIN frame=%llu input=%ux%u output=%ux%u\n",(unsigned long long)s_frame,w,h,ow,oh);
+        }
         void CompositeBlit(const Image& src,uint32_t sw,uint32_t sh,const Image& dst,uint32_t dw,uint32_t dh)
         {
             VkImageBlit r{};
@@ -4359,6 +4377,7 @@ uvec2 sbModernCarDepth()
             EndPass(); Begin(); FullBarrier();
             auto* guest=s_fullCompositeGuest;
             auto& rt=s_fullCompositeTarget;
+            if(DlssTraceActive()) fprintf(s_dlssFrameTrace,"%u FINISH target=%u host=%ux%u guest=%ux%u\n",++s_dlssTraceEvents,guest->base,rt.width,rt.height,guest->width,guest->height);
             CompositeBlit(rt.image,rt.width,rt.height,guest->image,guest->width,guest->height);
             FullBarrier();
             guest->areaFrame=~uint64_t(0);guest->cut=false;guest->wholeArea=true;
@@ -4394,6 +4413,8 @@ uvec2 sbModernCarDepth()
             CompositeBlit(guest->image,guest->width,guest->height,rt.image,rt.width,rt.height);
             FullBarrier();++s_stateEpoch;
             s_fullCompositeGuest=guest;s_fullCompositeFrame=s_frame;
+            BeginDlssFrameTrace(guest->width,guest->scale.y.Size(720),ow,oh);
+            if(DlssTraceActive()) fprintf(s_dlssFrameTrace,"%u PROMOTE target=%u pitch=%u host=%ux%u\n",++s_dlssTraceEvents,guest->base,guest->pitch,rt.width,rt.height);
             if(s_frame%120==0)fprintf(stderr,"[full-composite] promoted base %u: %ux%u -> %ux%u\n",guest->base,guest->width,guest->scale.y.Size(720),ow,oh);
             return true;
         }
@@ -4415,6 +4436,7 @@ uvec2 sbModernCarDepth()
             vkCmdCopyImage(s_cmd,rt.image.image,VK_IMAGE_LAYOUT_GENERAL,image.image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
             FullBarrier();
             s_fullCompositeSnapshot={image,w,h,base,bytes,endian,format,swap,s_frame,0};
+            if(DlssTraceActive()) fprintf(s_dlssFrameTrace,"%u SNAPSHOT base=%08X bytes=%u format=%u endian=%u swap=%u\n",++s_dlssTraceEvents,base,bytes,format,endian,unsigned(swap));
         }
 
         // Levels 2-3 (see s_passBarrier): before a draw whose vertex shader may
@@ -8243,6 +8265,8 @@ void main()
                 : uint32_t(destInfo.copy_dest_format);
             bool copy = copyControl.copy_command == xenos::CopyCommand::kRaw ||
                 copyControl.copy_command == xenos::CopyCommand::kConvert;
+            if(DlssTraceActive())
+                fprintf(s_dlssFrameTrace,"%u RESOLVE src=%u depth=%d pitch=%u dest=%08X destPitch=%u rect=%d,%d,%d,%d format=%u endian=%u swap=%u control=%08X clearColor=%u clearDepth=%u active=%d lineage=%d\n",++s_dlssTraceEvents,source?source->base:~0u,int(depthSource),pitch,destBase,unsigned(destPitch.copy_dest_pitch),int(r.x0),int(r.y0),int(r.x1),int(r.y1),format,unsigned(destInfo.copy_dest_endian),unsigned(destInfo.copy_dest_swap),unsigned(copyControl.value),unsigned(copyControl.color_clear_enable),unsigned(copyControl.depth_clear_enable),int(s_fullCompositeGuest&&source==s_fullCompositeGuest),int(s_fullCompositeResolvedGuest&&source==s_fullCompositeResolvedGuest));
             bool fullSnapshot=false;
             const bool carryComposite = s_fullCompositeResolvedGuest && source==s_fullCompositeResolvedGuest && s_fullCompositeSnapshot.frame==s_frame && s_fullCompositeSnapshot.sequence && s_fullCompositeSnapshot.sequence==writewatch::WriteSequence(s_fullCompositeSnapshot.base,s_fullCompositeSnapshot.bytes);
             s_fullCompositeResolvedGuest=nullptr;
@@ -8829,6 +8853,7 @@ void main()
                                     siblings.push_back(q);
                     }
                     uint64_t written = writewatch::MarkWritten(rangeBase, rangeBytes, writewatch::Writer::kResolve, rc.destBase);
+                    if(DlssTraceActive()) fprintf(s_dlssFrameTrace,"%u WRITE base=%08X bytes=%u sequence=%llu snapshot=%d\n",++s_dlssTraceEvents,rangeBase,rangeBytes,(unsigned long long)written,int(fullSnapshot));
                     if(fullSnapshot)
                     {
                         s_fullCompositeSnapshot.sequence=writewatch::WriteSequence(rangeBase,rangeBytes);
@@ -11685,6 +11710,17 @@ void main(){
             auto di = Reg<reg::RB_DEPTH_INFO>();
             depth = GetTarget(di.depth_base, uint32_t(di.depth_format), true, pitch);
         }
+        if(DlssTraceActive())
+        {
+            fprintf(s_dlssFrameTrace,"%u DRAW vs=%016llX ps=%016llX count=%u pitch=%u color=%u,%u,%u,%u depth=%u z=%u stencil=%u mask=%X",++s_dlssTraceEvents,(unsigned long long)s_vs->hash,(unsigned long long)s_ps->hash,count,pitch,color[0]?color[0]->base:~0u,color[1]?color[1]->base:~0u,color[2]?color[2]->base:~0u,color[3]?color[3]->base:~0u,depth?depth->base:~0u,unsigned(depthControl.z_enable),unsigned(depthControl.stencil_enable),writeMask);
+            for(uint32_t n=0;n<32;++n)
+            {
+                if(!(((s_vs->info.texture2DMask|s_ps->info.texture2DMask)>>n)&1u)) continue;
+                const uint32_t a=XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+n*6;
+                fprintf(s_dlssFrameTrace," t%u=%08X:%08X:%08X:%08X",n,unsigned(s_regs[a]),unsigned(s_regs[a+1]),unsigned(s_regs[a+2]),unsigned(s_regs[a+3]));
+            }
+            fputc('\n',s_dlssFrameTrace);
+        }
         if(s_fullCompositeGuest && (color[0]==s_fullCompositeGuest || color[1]==s_fullCompositeGuest || color[2]==s_fullCompositeGuest || color[3]==s_fullCompositeGuest))
         {
             if(color[0]==s_fullCompositeGuest && !depth && !color[1] && !color[2] && !color[3] && s_fullCompositeFrame==s_frame && s_ps->hash!=gpu::bloom::kCombinePs && s_ps->hash!=gpu::bloom::kShotCombinePs)
@@ -14444,6 +14480,11 @@ void main(){
             snapshot.format==pc.format&&(pc.swizzle&511u)==identity;
         if(FullCompositeEnabled() && s_fullCompositeFrame==s_frame && !full && between==0.f && s_frame%120==0)
             fprintf(stderr,"[full-composite] present rejected frame=%llu snapshotFrame=%llu base=%08X/%08X bytes=%u/%u seq=%llu/%llu format=%u/%u endian=%u/%u swizzle=%u/%u size=%ux%u debug=%d\n",(unsigned long long)s_frame,(unsigned long long)snapshot.frame,pc.base,snapshot.base,frontBytes,snapshot.bytes,(unsigned long long)writewatch::WriteSequence(pc.base,frontBytes),(unsigned long long)snapshot.sequence,pc.format,snapshot.format,pc.endian,snapshot.endian,pc.swizzle&511u,identity,width,height,int(showTexture[0]!=0));
+        if(DlssTraceActive() && between==0.f)
+        {
+            fprintf(s_dlssFrameTrace,"%u PRESENT base=%08X bytes=%u format=%u endian=%u swizzle=%u size=%ux%u tiled=%u full=%d scaled=%d snapshot=%08X snapshotSeq=%llu frontSeq=%llu snapshotFrame=%llu\n",++s_dlssTraceEvents,pc.base,frontBytes,pc.format,pc.endian,pc.swizzle,width,height,pc.tiled,int(full),int(scaled),snapshot.base,(unsigned long long)snapshot.sequence,(unsigned long long)writewatch::WriteSequence(pc.base,frontBytes),(unsigned long long)snapshot.frame);
+            fflush(s_dlssFrameTrace);
+        }
         if(full) scaled=true;
         uint32_t outW = full?snapshot.width:scaled ? s_scaled.scale.x.Size(width) : width, outH = full?snapshot.height:scaled ? s_scaled.scale.y.Size(height) : height;
         const bool b = between != 0.0f;
@@ -14730,6 +14771,13 @@ void main(){
     void OnSwap(uint64_t frame)
     {
         if(s_vk) FinishFullComposite();
+        if(s_dlssFrameTrace && s_dlssTraceFrame==s_frame)
+        {
+            fprintf(s_dlssFrameTrace,"END frame=%llu events=%u truncated=%d\n",(unsigned long long)s_frame,s_dlssTraceEvents,int(s_dlssTraceEvents>=4096));
+            fflush(s_dlssFrameTrace);
+            s_dlssTraceFrame=~uint64_t(0);
+            if(s_dlssTraceFrames>=12) {fclose(s_dlssFrameTrace);s_dlssFrameTrace=nullptr;}
+        }
         HfrDrawMatchSwap(frame);  // DIAG (v0.1.5 HFR scoping)
         if (VectorDebugEnabled())
         {
