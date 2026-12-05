@@ -2695,6 +2695,27 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
 )");
                         }
                     }
+                    // Reconstructed scene reads use explicit LOD zero.
+                    const std::string fetchPrefix = "texture(t2d_0, ";
+                    size_t fetchAt=0;
+                    while((fetchAt=enhancedSource.find(fetchPrefix,fetchAt))!=std::string::npos)
+                    {
+                        enhancedSource.replace(fetchAt,fetchPrefix.size(),"sbReconstructedScene(");
+                        fetchAt+=21;
+                    }
+                    const size_t helperAt=enhancedSource.find("vec4 sbRadialGroup(");
+                    if(helperAt!=std::string::npos)
+                        enhancedSource.insert(helperAt,R"(
+vec4 sbReconstructedScene(vec2 uv,float bias)
+{
+    if ((pc.vfRedirect[2].w & 2097152u) == 0u)
+        return texture(t2d_0,uv,bias);
+    ivec2 n=textureSize(t2d_0,0);
+    if (all(lessThanEqual(abs(uv-i_i0.xy),vec2(0.000001))))
+        return texelFetch(t2d_0,clamp(ivec2(gl_FragCoord.xy),ivec2(0),n-1),0);
+    return textureLod(t2d_0,uv,0.0);
+}
+)");
                     glsl = &enhancedSource;
                 }
             }
@@ -13087,6 +13108,12 @@ void main(){
         }
         if(radialCompose && color[0]==&s_fullCompositeTarget && liveTemporal)
         {
+            static const bool exactScene=[] {const char* v=std::getenv("NFSMW_DLSS_EXACT_SCENE");return !v||v[0]!='0';}();
+            if(exactScene && liveView && liveFrame==s_frame && textureInfos[0].imageView==liveView)
+            {
+                pc.vfRedirect[2][3]|=2097152u;
+                if(s_frame%120==0) fprintf(stderr,"[dlss-quality] exact reconstructed center tap, explicit LOD zero\n");
+            }
             static const float align=[] {const char* v=std::getenv("NFSMW_DLSS_PIXEL_CENTER");if(!v)return 0.f;float x=float(std::atof(v));return std::isfinite(x)?std::clamp(x,-1.f,1.f):0.f;}();
             uint32_t iw=0,ih=0,ow=0,oh=0;
             if(align!=0.f && video::TemporalDimensions(iw,ih,ow,oh) && iw&&ih&&ow&&oh && iw<ow)
