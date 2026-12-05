@@ -2655,7 +2655,7 @@ vec4 sbRadialGroup(int first, int last)
         }
     }
 #endif
-    if ((pc.flags & 1024u) != 0u)
+    if ((pc.flags & 1024u) != 0u || (pc.vfRedirect[2].w & 4194304u) != 0u)
         return texture(t2d_0, i_i0.xy, fetchLodBias(0u));
     vec2 base = i_i0.xy;
     vec2 delta = i_i3.zw - base;
@@ -2715,6 +2715,17 @@ vec4 sbReconstructedScene(vec2 uv,float bias)
         return texelFetch(t2d_0,clamp(ivec2(gl_FragCoord.xy),ivec2(0),n-1),0);
     return textureLod(t2d_0,uv,0.0);
 }
+)");
+                    // Diagnostic visual treatment isolation. The radial groups
+                    // can be neutralized without changing the user's MB setting.
+                    // A raw center reference still goes through the same target,
+                    // resolves, HUD and presenter as the normal composite.
+                    const std::string outMarker="o_c0 = o_color[0];";
+                    const size_t outAt=enhancedSource.find(outMarker);
+                    if(outAt!=std::string::npos)
+                        enhancedSource.insert(outAt+outMarker.size(),R"(
+    if ((pc.vfRedirect[2].w & 8388608u) != 0u)
+        o_c0.rgb = texelFetch(t2d_0,clamp(ivec2(gl_FragCoord.xy),ivec2(0),textureSize(t2d_0,0)-1),0).rgb;
 )");
                     glsl = &enhancedSource;
                 }
@@ -2948,7 +2959,7 @@ vec4 sbReconstructedScene(vec2 uv,float bias)
             {
                 uint z = uint(clamp(gl_FragCoord.z, 0.0, 1.0) * 65534.0);
                 imageAtomicMin(sbCoverageImage, p, (z << 16u) | uint(round((1.0 - alpha) * 65535.0)));
-                if (pc.vfRedirect[2].w != 2u)
+                if ((pc.vfRedirect[2].w & 3u) != 2u)
                     imageAtomicAdd(sbOpacityImage, p, uint(round(-log(max(1.0 - alpha, 0.001)) * 4096.0)));
             }
         }
@@ -13108,6 +13119,13 @@ void main(){
         }
         if(radialCompose && color[0]==&s_fullCompositeTarget && liveTemporal)
         {
+            static const int treatment=[] {const char* v=std::getenv("NFSMW_DLSS_TREATMENT");return v?std::clamp(std::atoi(v),0,2):0;}();
+            if(treatment && liveView && liveFrame==s_frame && textureInfos[0].imageView==liveView)
+            {
+                pc.vfRedirect[2][3]|=4194304u;
+                if(treatment==2) {pc.vfRedirect[2][3]|=8388608u; pc.flags &= ~(16384u|32768u|512u); pc.vfRedirect[2][3]&=~768u;}
+                if(s_frame%120==0) fprintf(stderr,"[dlss-treatment] mode=%d\n",treatment);
+            }
             static const bool exactScene=[] {const char* v=std::getenv("NFSMW_DLSS_EXACT_SCENE");return !v||v[0]!='0';}();
             if(exactScene && liveView && liveFrame==s_frame && textureInfos[0].imageView==liveView)
             {
