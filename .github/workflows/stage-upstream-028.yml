@@ -1,0 +1,45 @@
+name: Stage upstream SpeedBreaker 0.2.8
+on:
+  push:
+    branches: ['upgrade/0.2.8']
+    paths: ['.github/workflows/stage-upstream-028.yml']
+permissions:
+  contents: write
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply exact upstream release with three-way merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/SpeedBreakerProject/speedbreaker.git
+          git fetch --no-tags upstream b37624229c6b5ff18a8e98fecfa056e8ed7b4f1b
+          upstream=b37624229c6b5ff18a8e98fecfa056e8ed7b4f1b
+          mkdir -p "$RUNNER_TEMP/migration"
+          git diff --stat "$upstream^" "$upstream" > "$RUNNER_TEMP/migration/upstream-stat.txt"
+          if git cherry-pick -x "$upstream"; then
+            git log -1 --stat > "$RUNNER_TEMP/migration/merge-result.txt"
+            git push origin HEAD:refs/heads/upgrade/0.2.8
+          else
+            git status --short > "$RUNNER_TEMP/migration/conflicts.txt"
+            git diff --name-only --diff-filter=U > "$RUNNER_TEMP/migration/conflicted-paths.txt"
+            git diff --cc > "$RUNNER_TEMP/migration/conflict-review.diff"
+            git diff --cached --stat > "$RUNNER_TEMP/migration/staged-stat.txt"
+            cat "$RUNNER_TEMP/migration/conflicts.txt"
+            git cherry-pick --abort
+            echo "::error::Upstream merge requires manual reconciliation; no conflicting code pushed."
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: upstream-028-merge-report
+          path: ${{ runner.temp }}/migration/
+          retention-days: 7
