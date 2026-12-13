@@ -33,6 +33,36 @@ jobs:
             git diff --cc > "$RUNNER_TEMP/migration/conflict-review.diff"
             git diff --cached --stat > "$RUNNER_TEMP/migration/staged-stat.txt"
             cat "$RUNNER_TEMP/migration/conflicts.txt"
+            # Reconcile only the reviewed renderer scale conflict; refuse all others.
+            if python3 - <<'PY'
+          import pathlib, subprocess, re
+          conflicts=subprocess.check_output(["git","diff","--name-only","--diff-filter=U"],text=True).splitlines()
+          path="runtime/gpu/renderer.cpp"
+          if conflicts != [path]:
+              raise SystemExit("Unexpected conflict list")
+          p=pathlib.Path(path)
+          s=p.read_text()
+          pattern=r"(?m)^<<<<<<< HEAD\n(.*?)^=======\n(.*?)^>>>>>>> b376242[^\n]*\n"
+          matches=list(re.finditer(pattern,s,re.S|re.M))
+          if len(matches)!=1:
+              raise SystemExit("Unexpected conflict count")
+          m=matches[0]
+          if "split && !video::TemporalLiveEnabled()" not in m[1] or "OneXAuto(regionW, regionH)" not in m[2]:
+              raise SystemExit("Unexpected conflict contents")
+          resolved=m[2].replace("if (split)","if (split && !video::TemporalLiveEnabled())").replace("const bool splitCapped = split && !(","const bool splitCapped = split && !video::TemporalLiveEnabled() && !(")
+          s=s[:m.start()]+resolved+s[m.end():]
+          if re.search(r"(?m)^(<<<<<<<|=======|>>>>>>>)",s):
+              raise SystemExit("Unresolved conflict markers")
+          p.write_text(s)
+          PY
+            then
+              git add runtime/gpu/renderer.cpp
+              git diff --cached --check
+              git -c core.editor=true cherry-pick --continue
+              git log -1 --stat > "$RUNNER_TEMP/migration/merge-result.txt"
+              git push origin HEAD:refs/heads/upgrade/0.2.8
+              exit 0
+            fi
             git cherry-pick --abort
             echo "::error::Upstream merge requires manual reconciliation; no conflicting code pushed."
             exit 1
