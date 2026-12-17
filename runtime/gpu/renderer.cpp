@@ -13556,7 +13556,7 @@ void main(){
         // Explicit diagnostic only: do not spend CPU on replay just because
         // a startup-only DLSS preset was selected.
         static const bool temporalTrace = [] { const char* v=std::getenv("NFSMW_TEMPORAL_TRACE"); return v && v[0]=='1'; }();
-        const bool needMotionHistory = liveTemporal || temporalTrace || (sceneTest && sceneTest[0]=='1') || (historyView && (historyView[0] == '1' || historyView[0] == '2'));
+        const bool needMotionHistory = captureDepth && (liveTemporal || settings::GetInt(settings::Id::MotionBlurType)==5 || temporalTrace || (sceneTest && sceneTest[0]=='1') || (historyView && (historyView[0] == '1' || historyView[0] == '2')));
         uint32_t historyBytes = 4096;
         if (vectorGeometry && needMotionHistory && !s_vs->info.constRelative && !s_ps->info.constRelative)
         {
@@ -16019,7 +16019,7 @@ void main(){
             if(s_dlssTraceFrames>=12) {fclose(s_dlssFrameTrace);s_dlssFrameTrace=nullptr;}
         }
         HfrDrawMatchSwap(frame);  // DIAG (v0.1.5 HFR scoping)
-        if (VectorDebugEnabled())
+        if (!s_vectorCur.empty() || !s_vectorPrev.empty() || s_vectorMatched)
         {
             if (std::getenv("NFSMW_VECTOR_LOG") && frame % 120 == 0)
             {
