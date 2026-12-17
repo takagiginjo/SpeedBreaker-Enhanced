@@ -2781,15 +2781,20 @@ vec4 sbReconstructedScene(vec2 uv,float bias)
         uvec2 carDepth = sbModernCarDepth();
         float protect = sbModernProtect(uv, z, carDepth.x, carDepth.y);
         vec2 delta = i_i3.zw - uv;
-        if (modernMode == 1u && protect < 0.999 && length(delta) > 0.00001)
+        if (modernMode == 3u) {
+            uint packed=sbVelocityAt(uv);
+            delta=(packed & 65535u)==65535u ? vec2(0.0) : -(vec2(float(packed & 255u),float((packed >> 8u) & 255u))-127.0)/127.0*0.125*float((pc.flags >> 16u)&1023u)*0.005;
+        }
+        if ((modernMode == 1u || modernMode == 3u) && protect < 0.999 && length(delta) > 0.00001)
         {
             vec3 center = texture(t2d_0, uv, fetchLodBias(0u)).rgb;
             vec3 sum = center;
             float weight = 1.0;
             float rayLength = length(delta);
-            for (int k = 1; k < 32; ++k)
+            int taps=(pc.vfRedirect[2].w & 16777216u)!=0u?16:8;
+            for (int k = 1; k < taps; ++k)
             {
-                float t = float(k) / 31.0;
+                float t = modernMode==3u ? (float(k)+0.5)/float(taps)-0.5 : float(k)/float(taps-1);
                 vec2 raw = uv + delta * t;
                 vec2 p = clamp(raw, vec2(0.0), vec2(1.0));
                 uint tap = sbVelocityAt(p) >> 16u;
@@ -2875,6 +2880,13 @@ vec4 sbReconstructedScene(vec2 uv,float bias)
             }
         }
     }
+    float ca=float((pc.vfRedirect[2].w >> 25u)&127u)*0.01;
+    if(ca>0.0 && (pc.flags & 6144u)==0u){
+        vec2 uv=i_i0.xy,r=uv-0.5,o=r*dot(r,r)*0.003*ca;
+        vec3 center=texture(t2d_0,uv,fetchLodBias(0u)).rgb;
+        o_c0.r=max(0.0,o_c0.r+texture(t2d_0,clamp(uv+o,vec2(0),vec2(1)),fetchLodBias(0u)).r-center.r);
+        o_c0.b=max(0.0,o_c0.b+texture(t2d_0,clamp(uv-o,vec2(0),vec2(1)),fetchLodBias(0u)).b-center.b);
+    }
     // AO diagnostic modes reuse the vector view bits only when AO view bit is set.
     uint sbAoDiag = (pc.flags & 16u) != 0u ? (pc.flags & 6144u) : 0u;
     // Experimental depth-neighbour occlusion, not the original game AO.
@@ -2900,10 +2912,10 @@ vec4 sbReconstructedScene(vec2 uv,float bias)
             }
             float occ = 0.0;
             float nearSky = 0.0;
-            for (int j = 0; j < 16; ++j)
+            for (int j = 0; j < 8; ++j)
             {
-                float a = float(j & 7) * 0.7853981634 + (j >= 8 ? 0.3926990817 : 0.0);
-                float radius = j < 8 ? 3.0 : 8.0;
+                float a = float(j & 3) * 1.5707963268 + (j >= 4 ? 0.7853981634 : 0.0);
+                float radius = j < 4 ? 3.0 : 8.0;
                 vec2 offset = vec2(cos(a), sin(a)) * radius;
                 uint z = sbVelocityAt(uv + offset * stepUV) >> 16u;
                 if (z < 65535u)
@@ -2917,8 +2929,8 @@ vec4 sbReconstructedScene(vec2 uv,float bias)
             }
             // Suppress occlusion near missing/far depth (rooflines and foliage),
             // without blurring the depth buffer or altering its velocity users.
-            float edgeConfidence = 1.0 - smoothstep(0.0, 4.0, nearSky);
-            float ao = clamp(0.40 * occ / 16.0 * edgeConfidence * float((pc.flags >> 29u) & 7u) * 0.5, 0.0, 0.95);
+            float edgeConfidence = 1.0 - smoothstep(0.0, 2.0, nearSky);
+            float ao = clamp(0.40 * occ / 8.0 * edgeConfidence * float((pc.flags >> 29u) & 7u) * 0.5, 0.0, 0.95);
             if ((pc.flags & 16u) != 0u && sbAoDiag == 0u) o_c0 = vec4(vec3(1.0 - ao), 1.0);
             else
             {
@@ -12183,7 +12195,7 @@ void main()
                 return false;
             }();
             return diagnostic || video::TemporalLiveEnabled() ||
-                settings::GetInt(settings::Id::MotionBlurType)==4 ||
+                (settings::GetInt(settings::Id::MotionBlurType)==4 || settings::GetInt(settings::Id::MotionBlurType)==5) ||
                 settings::GetBool(settings::Id::ExperimentalAo) || settings::GetBool(settings::Id::AoView);
         }
         void PrepareVectorImage(bool capture, bool ao)
@@ -14075,13 +14087,15 @@ void main(){
                 pc.flags |= uint32_t(std::clamp(settings::GetInt(settings::Id::ObjectShutter), 0, 200) / 50) << 26;
                 pc.flags |= uint32_t(std::clamp(settings::GetInt(settings::Id::AoIntensity), 0, 200) / 50) << 29;
                 pc.vfRedirect[2][3] = uint32_t(std::clamp(settings::GetInt(settings::Id::AoProtection), 0, 2));
-                if (blurMode == 4 && radialCompose && !diagnostic)
+                if(settings::GetInt(settings::Id::MotionBlurQuality)>=16) pc.vfRedirect[2][3] |= 16777216u;
+                pc.vfRedirect[2][3] |= uint32_t(std::clamp(settings::GetInt(settings::Id::ChromaticAberration),0,100)) << 25;
+                if ((blurMode == 4 || blurMode == 5) && radialCompose && !diagnostic)
                 {
                     pc.flags |= 1024u; // neutralize original radial groups, preserve stock composite
                     const bool modernView = settings::GetBool(settings::Id::ModernMask);
-                    pc.vfRedirect[2][3] |= (modernView ? 2u : 1u) << 8;
+                    pc.vfRedirect[2][3] |= (modernView ? 2u : (blurMode == 5 ? 3u : 1u)) << 8;
                     static const bool modernV2 = std::getenv("NFSMW_MODERN_V2") != nullptr;
-                    if (modernV2) pc.vfRedirect[2][3] |= 1024u;
+                    if (modernV2 || blurMode == 5) pc.vfRedirect[2][3] |= 1024u;
                     pc.vfRedirect[2][3] |= uint32_t(std::clamp(settings::GetInt(settings::Id::ModernFocus),0,100)) << 11;
                 }
             }
