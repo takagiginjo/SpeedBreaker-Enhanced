@@ -253,6 +253,7 @@ namespace settings
         constexpr EnumEntry kMotionBlurTypes[] = {
             { 0, "original", "Original" },
             { 4, "modern", "Modern (Experimental)" },
+            { 5, "vector", "Vector (Experimental)" },
             { 2, "off", "Off" },
         };
 
@@ -453,8 +454,14 @@ namespace settings
               .env = "NFSMW_ENHANCED_BLOOM", .defaultValue = 0 },
             { .id = Id::MotionBlurType, .category = Category::Graphics, .type = Type::Enum, .apply = Apply::Live,
               .table = "video", .key = "motion_blur_type", .label = "Motion Blur Type",
-              .description = "Original radial blur, Modern depth-aware radial blur, or Off. Changes live.",
+              .description = "Original radial blur, Modern depth-aware radial blur, Vector, or Off. Changes live.",
               .env = "NFSMW_MOTION_BLUR_TYPE", .defaultValue = 0, .entries = kMotionBlurTypes },
+            { .id = Id::MotionBlurQuality, .category = Category::Graphics, .type = Type::Int, .apply = Apply::Live,
+              .table = "video", .key = "motion_blur_samples", .label = "Motion Blur Samples",
+              .description = "Performance (8) or Quality (16).", .defaultValue = 8, .min = 8, .max = 16, .step = 8 },
+            { .id = Id::ChromaticAberration, .category = Category::Graphics, .type = Type::Int, .apply = Apply::Live,
+              .table = "video", .key = "chromatic_aberration", .label = "Chromatic Aberration",
+              .description = "Experimental radial scene color dispersion.", .defaultValue = 0, .min = 0, .max = 100, .step = 5, .unit = "%" },
             { .id = Id::ExperimentalAo, .category = Category::Graphics, .type = Type::Bool, .apply = Apply::Live,
               .table = "video", .key = "experimental_ao", .label = "Experimental AO",
               .description = "Experimental depth-neighbour contact shading.",
