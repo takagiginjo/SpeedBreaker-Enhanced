@@ -64,6 +64,8 @@ namespace settings
         ReflectionSupersampling,
         EnhancedBloom,
         MotionBlurType,
+        MotionBlurQuality,
+        ChromaticAberration,
         ExperimentalAo,
         AoIntensity,
         AoProtection,
