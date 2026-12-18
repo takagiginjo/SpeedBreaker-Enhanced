@@ -2629,7 +2629,10 @@ vec4 sbRadialGroup(int first, int last)
             float weight = 0.0;
             for (int k = first; k < last; ++k)
             {
-                vec2 p = clamp(uv - v * strength * (float(k + 1) / 31.0), vec2(0.0), vec2(1.0));
+                // Center the shutter on the current pixel. A centered shutter
+                // removes the prior one-sided streak; its sign is symmetric.
+                float t = (float(k) + 0.5) / 31.0 - 0.5;
+                vec2 p = clamp(uv + v * strength * t, vec2(0.0), vec2(1.0));
                 uint tap = sbVelocityAt(p);
                 if ((tap & 65535u) != 65535u)
                 {
@@ -2638,7 +2641,13 @@ vec4 sbRadialGroup(int first, int last)
                     // Keep a bounded, soft rejection to limit silhouette bleeding.
                     float depthDelta = abs(float(tap >> 16u) - float(packed >> 16u));
                     float tolerance = clamp(256.0 + length(p - uv) * 24576.0, 256.0, 3072.0);
-                    float tapWeight = 1.0 - smoothstep(tolerance * 0.5, tolerance, depthDelta);
+                    vec2 tapV = (vec2(float(tap & 255u), float((tap >> 8u) & 255u)) - 127.0) / 127.0 * 0.125;
+                    vec2 dims = vec2(imageSize(sbVelocityImage));
+                    float mismatch = length((tapV-v)*dims);
+                    float threshold = 1.5 + 0.20*max(length(v*dims),length(tapV*dims));
+                    float adaptive = 1.0-smoothstep(threshold,3.0*threshold,mismatch);
+                    float tapWeight = (1.0 - smoothstep(tolerance * 0.5, tolerance, depthDelta))
+                                      * adaptive * (1.0 - 0.9*abs(t));
                     if (tapWeight > 0.0)
                     {
                         sum += texture(t2d_0, p, fetchLodBias(0u)) * tapWeight;
