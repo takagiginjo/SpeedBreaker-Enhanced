@@ -1,6 +1,9 @@
 name: Enhanced - Windows experimental build
 on:
   workflow_dispatch:
+  push:
+    branches: [experiment/vmb2-symmetric-repair]
+    paths: ['runtime/gpu/renderer.cpp', '.github/workflows/windows-experimental.yml']
     inputs:
       export_private:
         description: Export authorized personal testing executable (private repository only)
