@@ -2623,10 +2623,8 @@ vec2 sbClipUv(vec4 p)
                 if (complete && mainAt != std::string::npos)
                 {
                     enhancedSource.insert(mainAt, R"(
-#ifdef SB_VECTOR_HYBRID
 bool sbVectorCached = false;
 vec4 sbVectorCachedColor;
-#endif
 vec4 sbRadialGroup(int first, int last)
 {
 #ifdef SB_VECTOR_HYBRID
