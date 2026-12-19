@@ -2592,14 +2592,21 @@ vec2 sbClipUv(vec4 p)
                 if (complete && mainAt != std::string::npos)
                 {
                     enhancedSource.insert(mainAt, R"(
+#ifdef SB_VECTOR_HYBRID
+bool sbVectorCached = false;
+vec4 sbVectorCachedColor;
+#endif
 vec4 sbRadialGroup(int first, int last)
 {
 #ifdef SB_VECTOR_HYBRID
     if ((pc.flags & 512u) != 0u)
     {
+        // Every original radial group must see the same symmetric result:
+        // otherwise the game's unequal group weights bias the shutter direction.
+        if (sbVectorCached) return sbVectorCachedColor;
         vec2 uv = i_i0.xy;
+        vec4 center = texture(t2d_0, uv, fetchLodBias(0u));
         uint packed = sbVelocityAt(uv);
-        // Fill small holes only where the original pixel has a recorded depth.
         if ((packed & 65535u) == 65535u && (packed >> 16u) < 65535u)
         {
             vec2 pixel = 1.0 / vec2(imageSize(sbVelocityImage));
@@ -2611,52 +2618,41 @@ vec4 sbRadialGroup(int first, int last)
                     if (x == 0 && y == 0) continue;
                     uint q = sbVelocityAt(uv + vec2(x,y) * pixel);
                     float d = abs(float(q >> 16u) - float(packed >> 16u));
-                    if ((q & 65535u) != 65535u && d < best)
-                    {
-                        best = d;
-                        candidate = q;
-                    }
+                    if ((q & 65535u) != 65535u && d < best) { best=d; candidate=q; }
                 }
             packed = candidate;
         }
+        sbVectorCached = true;
+        sbVectorCachedColor = center;
         if ((packed & 65535u) != 65535u)
         {
-            vec2 v = vec2(float(packed & 255u), float((packed >> 8u) & 255u));
-            v = (v - 127.0) / 127.0 * 0.125;
+            vec2 v = (vec2(float(packed & 255u), float((packed >> 8u) & 255u)) - 127.0) / 127.0 * 0.125;
             float strength = float((pc.flags >> 16u) & 1023u) * 0.005;
             if ((pc.flags & 8192u) != 0u) strength *= 8.0;
-            vec4 sum = vec4(0.0);
-            float weight = 0.0;
-            for (int k = first; k < last; ++k)
+            vec2 dims = vec2(imageSize(sbVelocityImage));
+            vec4 sum = center;
+            float weight = 1.0;
+            // 16 paired taps span both sides equally. The center stays as an anchor.
+            for (int k = 0; k < 16; ++k)
             {
-                // Center the shutter on the current pixel. A centered shutter
-                // removes the prior one-sided streak; its sign is symmetric.
-                float t = (float(k) + 0.5) / 31.0 - 0.5;
-                vec2 p = clamp(uv + v * strength * t, vec2(0.0), vec2(1.0));
+                float t = (float(k) + 0.5) / 16.0 - 0.5;
+                vec2 p = uv + v * strength * t;
+                if (any(lessThan(p,vec2(0.0))) || any(greaterThan(p,vec2(1.0)))) continue;
                 uint tap = sbVelocityAt(p);
-                if ((tap & 65535u) != 65535u)
-                {
-                    // Adaptive depth tolerance in packed depth units.
-                    // Longer UV trajectories need more tolerance on sloped surfaces.
-                    // Keep a bounded, soft rejection to limit silhouette bleeding.
-                    float depthDelta = abs(float(tap >> 16u) - float(packed >> 16u));
-                    float tolerance = clamp(256.0 + length(p - uv) * 24576.0, 256.0, 3072.0);
-                    vec2 tapV = (vec2(float(tap & 255u), float((tap >> 8u) & 255u)) - 127.0) / 127.0 * 0.125;
-                    vec2 dims = vec2(imageSize(sbVelocityImage));
-                    float mismatch = length((tapV-v)*dims);
-                    float threshold = 1.5 + 0.20*max(length(v*dims),length(tapV*dims));
-                    float adaptive = 1.0-smoothstep(threshold,3.0*threshold,mismatch);
-                    float tapWeight = (1.0 - smoothstep(tolerance * 0.5, tolerance, depthDelta))
-                                      * adaptive * (1.0 - 0.9*abs(t));
-                    if (tapWeight > 0.0)
-                    {
-                        sum += texture(t2d_0, p, fetchLodBias(0u)) * tapWeight;
-                        weight += tapWeight;
-                    }
-                }
+                if ((tap & 65535u) == 65535u) continue;
+                float depthDelta = abs(float(tap >> 16u) - float(packed >> 16u));
+                float tolerance = clamp(256.0 + length(p - uv) * 24576.0, 256.0, 3072.0);
+                vec2 tapV = (vec2(float(tap & 255u), float((tap >> 8u) & 255u)) - 127.0) / 127.0 * 0.125;
+                float mismatch = length((tapV-v)*dims);
+                float threshold = 1.5 + 0.20*max(length(v*dims),length(tapV*dims));
+                float adaptive = 1.0-smoothstep(threshold,3.0*threshold,mismatch);
+                float tapWeight = (1.0-smoothstep(tolerance*0.5,tolerance,depthDelta))*adaptive*(1.0-0.9*abs(t));
+                sum += texture(t2d_0, p, fetchLodBias(0u)) * tapWeight;
+                weight += tapWeight;
             }
-            return weight > 0.0 ? sum / weight : texture(t2d_0, uv, fetchLodBias(0u));
+            sbVectorCachedColor = sum / weight;
         }
+        return sbVectorCachedColor;
     }
 #endif
     if ((pc.flags & 1024u) != 0u)
