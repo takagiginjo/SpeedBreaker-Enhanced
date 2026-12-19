@@ -2663,10 +2663,12 @@ vec4 sbRadialGroup(int first, int last)
             vec2 dims = vec2(imageSize(sbVelocityImage));
             vec4 sum = center;
             float weight = 1.0;
-            // 16 paired taps span both sides equally. The center stays as an anchor.
-            for (int k = 0; k < 16; ++k)
+            // Quality bit comes from the existing 8/16 sample setting.
+            // Center is included twice so the other taps form symmetric pairs.
+            int taps = ((pc.vfRedirect[2].w & 16777216u) != 0u) ? 16 : 8;
+            for (int k = 1; k < taps; ++k)
             {
-                float t = (float(k) + 0.5) / 16.0 - 0.5;
+                float t = float(k) / float(taps) - 0.5;
                 vec2 p = uv + v * strength * t;
                 if (any(lessThan(p,vec2(0.0))) || any(greaterThan(p,vec2(1.0)))) continue;
                 uint tap = sbVelocityAt(p);
