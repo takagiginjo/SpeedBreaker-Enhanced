@@ -2786,9 +2786,16 @@ vec4 sbReconstructedScene(vec2 uv,float bias)
         uvec2 carDepth = sbModernCarDepth();
         float protect = sbModernProtect(uv, z, carDepth.x, carDepth.y);
         vec2 delta = i_i3.zw - uv;
+        uint centerPacked = sbVelocityAt(uv);
+        bool centerVectorValid = (centerPacked & 65535u) != 65535u;
+        float vectorStrength = float((pc.flags >> 16u)&1023u)*0.005;
         if (modernMode == 3u) {
-            uint packed=sbVelocityAt(uv);
-            delta=(packed & 65535u)==65535u ? vec2(0.0) : -(vec2(float(packed & 255u),float((packed >> 8u) & 255u))-127.0)/127.0*0.125*float((pc.flags >> 16u)&1023u)*0.005;
+            // Use captured vectors where available. Missing history on a
+            // depth-valid surface falls back to the game's camera/radial ray.
+            if (centerVectorValid)
+                delta = -(vec2(float(centerPacked & 255u),float((centerPacked >> 8u) & 255u))-127.0)/127.0*0.125*vectorStrength;
+            else if (z == 65535u)
+                delta = vec2(0.0);
         }
         if ((modernMode == 1u || modernMode == 3u) && protect < 0.999 && length(delta) > 0.00001)
         {
@@ -2799,10 +2806,13 @@ vec4 sbReconstructedScene(vec2 uv,float bias)
             int taps=(pc.vfRedirect[2].w & 16777216u)!=0u?16:8;
             for (int k = 1; k < taps; ++k)
             {
-                float t = modernMode==3u ? (float(k)+0.5)/float(taps)-0.5 : float(k)/float(taps-1);
+                // Symmetric around the center, with one extra center sample.
+                float t = modernMode==3u ? float(k)/float(taps)-0.5 : float(k)/float(taps-1);
                 vec2 raw = uv + delta * t;
+                if (modernMode==3u && (any(lessThan(raw,vec2(0.0))) || any(greaterThan(raw,vec2(1.0))))) continue;
                 vec2 p = clamp(raw, vec2(0.0), vec2(1.0));
-                uint tap = sbVelocityAt(p) >> 16u;
+                uint tapPacked = sbVelocityAt(p);
+                uint tap = tapPacked >> 16u;
                 // Permit foliage/sky silhouette integration while retaining
                 // stronger rejection close to the protected car.
                 float sameSurface = 0.0;
@@ -2810,17 +2820,27 @@ vec4 sbReconstructedScene(vec2 uv,float bias)
                     sameSurface = z == tap ? 1.0 : 0.0;
                 else
                 {
-                    float tolerance = clamp(384.0 + (all(equal(raw,p)) ? rayLength*t : length(p-uv))*32768.0, 384.0, 3072.0);
+                    float tolerance = clamp(384.0 + (all(equal(raw,p)) ? rayLength*abs(t) : length(p-uv))*32768.0, 384.0, 3072.0);
                     sameSurface = 1.0 - smoothstep(tolerance*0.5, tolerance, abs(float(tap)-float(z)));
                 }
                 float tapProtect = sbModernProtect(p, tap, carDepth.x, carDepth.y);
                 float boundary = max(protect, tapProtect);
                 float w = mix(mix(0.82, 1.0, sameSurface), sameSurface, boundary);
                 w *= 1.0 - max(0.0, tapProtect-protect);
+                if (modernMode == 3u) {
+                    w *= 1.0 - 0.9 * abs(t);
+                    if (centerVectorValid && (tapPacked & 65535u) != 65535u) {
+                        vec2 tv = -(vec2(float(tapPacked & 255u),float((tapPacked >> 8u) & 255u))-127.0)/127.0*0.125*vectorStrength;
+                        vec2 dims = vec2(textureSize(t2d_0,0));
+                        float mismatch = length((tv-delta)*dims);
+                        float limit = 1.5 + 0.20*max(length(tv*dims),length(delta*dims));
+                        w *= 1.0-smoothstep(limit,3.0*limit,mismatch);
+                    }
+                }
                 if (w > 0.0) { sum += texture(t2d_0, p, fetchLodBias(0u)).rgb * w; weight += w; }
             }
             vec3 blurred = sum / weight;
-            if ((pc.vfRedirect[2].w & 1024u) != 0u)
+            if (modernMode != 3u && (pc.vfRedirect[2].w & 1024u) != 0u)
                 o_c0.rgb = max(vec3(0.0), o_c0.rgb + (blurred - center) * (1.0 - protect));
             else
             {
@@ -3051,6 +3071,8 @@ float sbModernProtect(vec2 uv, uint z, uint nearZ, uint farZ)
     float back = 1.0 - smoothstep(float(farZ)+128.0, float(farZ)+640.0, float(z));
     float car = shape * front * back;
     float focus = float((pc.vfRedirect[2].w >> 11u) & 127u) * 0.01;
+    // The forward-road corridor belongs to Modern mode only.
+    if (((pc.vfRedirect[2].w >> 8u) & 3u) == 3u) focus = 0.0;
     // Smooth forward corridor, narrower near the horizon, wider near
     // the car, fading out below its bumper. No rectangular road patch.
     float halfWidth = mix(0.055, 0.23, smoothstep(0.37, 0.73, uv.y)) * focus;
