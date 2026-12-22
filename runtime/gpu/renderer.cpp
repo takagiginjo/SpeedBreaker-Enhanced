@@ -1,3 +1,4 @@
+#include <deque>
 // SpeedBreaker runtime. GPL-3.0-or-later (see COPYING).
 // See renderer.h. State translation follows Xenia (BSD): draw_util.cc and
 // vulkan/vulkan_pipeline_cache.cc.
@@ -12201,8 +12202,10 @@ void main()
         {
             std::array<uint32_t, 1024> constants{};
             bool duplicate = false;
+            uint32_t bytes=0;
         };
-        std::unordered_map<uint64_t, VectorHistoryEntry> s_vectorPrev, s_vectorCur;
+        std::unordered_map<uint64_t, uint32_t> s_vectorPrev, s_vectorCur;
+        std::deque<VectorHistoryEntry> sbPrevPool, sbCurPool;
         uint32_t s_vectorMatched = 0;
         Image s_vectorImage;
         Image s_coverageImage;
@@ -13292,11 +13295,12 @@ void main(){
             return skip(5, "pipeline creation failed");
         const TextureLayout& layout = *layoutChoice;
         static uint64_t captureFrame=~uint64_t(0);
-        static bool captureDepth=false, captureAo=false;
+        static bool captureDepth=false, captureAo=false, sbVectorMode=false;
         if(captureFrame!=s_frame)
         {
             captureFrame=s_frame;
             captureDepth=CaptureDepthNeeded();
+            sbVectorMode=settings::GetInt(settings::Id::MotionBlurType)==5;
             captureAo=false||false||std::getenv("NFSMW_AO_COVERAGE_VIEW");
             PrepareVectorImage(captureDepth,captureAo);
         }
@@ -13600,7 +13604,7 @@ void main(){
         // Explicit diagnostic only: do not spend CPU on replay just because
         // a startup-only DLSS preset was selected.
         static const bool temporalTrace = [] { const char* v=std::getenv("NFSMW_TEMPORAL_TRACE"); return v && v[0]=='1'; }();
-        const bool needMotionHistory = captureDepth && (liveTemporal || settings::GetInt(settings::Id::MotionBlurType)==5 || temporalTrace || (sceneTest && sceneTest[0]=='1') || (historyView && (historyView[0] == '1' || historyView[0] == '2')));
+        const bool needMotionHistory = captureDepth && (liveTemporal || sbVectorMode || temporalTrace || (sceneTest && sceneTest[0]=='1') || (historyView && (historyView[0] == '1' || historyView[0] == '2')));
         uint32_t historyBytes = 4096;
         if (vectorGeometry && needMotionHistory && !s_vs->info.constRelative && !s_ps->info.constRelative)
         {
@@ -13623,11 +13627,14 @@ void main(){
                 id = mix(id, s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + uint32_t(__builtin_ctz(bits)) * 6 + 1]);
             if (hasVertex && s_vectorCur.size() < 8192)
             {
-                auto [it, inserted] = s_vectorCur.try_emplace(id);
-                if (!inserted) it->second.duplicate = true;
+                auto [it, inserted] = s_vectorCur.try_emplace(id,uint32_t(s_vectorCur.size()));
+                if (!inserted) sbCurPool[it->second].duplicate = true;
                 else
                 {
-                    auto& dst = it->second.constants;
+                    if(it->second>=sbCurPool.size()) sbCurPool.emplace_back();
+                    auto& slotEntry=sbCurPool[it->second];
+                    slotEntry.duplicate=false;
+                    auto& dst = slotEntry.constants;
                     if (!constLayoutVs) memcpy(dst.data(), &s_regs[0x4000], 4096);
                     else
                     {
@@ -13635,11 +13642,13 @@ void main(){
                         for (uint32_t q = 0; q < 4; ++q)
                             for (uint64_t bits = s_vs->info.constUsed[q]; bits; bits &= bits - 1, ++slot)
                                 memcpy(dst.data() + slot * 4, &s_regs[0x4000 + (q * 64 + uint32_t(__builtin_ctzll(bits))) * 4], 16);
+                        if(slot==0) memset(dst.data(),0,16);
                         historyBytes = std::max(16u, slot * 16u);
                     }
+                    slotEntry.bytes=historyBytes;
                     auto old = s_vectorPrev.find(id);
-                    if (old != s_vectorPrev.end() && !old->second.duplicate)
-                        previousVector = &old->second;
+                    if (old != s_vectorPrev.end() && !sbPrevPool[old->second].duplicate && sbPrevPool[old->second].bytes==historyBytes)
+                        previousVector = &sbPrevPool[old->second];
                 }
             }
         }
@@ -14071,7 +14080,8 @@ void main(){
             }
         }
         // Opt-in ordered scene draw trace; no changes to blend state or pass order.
-        if (std::getenv("NFSMW_AO_TRACE") && s_frame % 120 == 0 && color[0] &&
+        static const bool sbTraceAo=std::getenv("NFSMW_AO_TRACE")!=nullptr;
+        if (sbTraceAo && s_frame % 120 == 0 && color[0] &&
             (color[0]->base == 0 || radialCompose || hybridCompose))
         {
             static uint64_t traceFrame = ~uint64_t(0);
@@ -16075,6 +16085,7 @@ void main(){
                 }
             }
             s_vectorPrev.swap(s_vectorCur);
+            sbPrevPool.swap(sbCurPool);
             s_vectorCur.clear();
             s_vectorMatched = 0;
         }
