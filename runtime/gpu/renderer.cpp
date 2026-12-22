@@ -2785,7 +2785,8 @@ vec4 sbReconstructedScene(vec2 uv,float bias)
         uint z = sbVelocityAt(uv) >> 16u;
         uvec2 carDepth = sbModernCarDepth();
         float protect = sbModernProtect(uv, z, carDepth.x, carDepth.y);
-        vec2 delta = i_i3.zw - uv;
+        vec2 cameraRay=i_i3.zw-uv;
+        vec2 delta = cameraRay;
         uint centerPacked = sbVelocityAt(uv);
         bool centerVectorValid = (centerPacked & 65535u) != 65535u;
         float vectorStrength = float((pc.flags >> 16u)&1023u)*0.005;
@@ -2796,6 +2797,12 @@ vec4 sbReconstructedScene(vec2 uv,float bias)
                 delta = -(vec2(float(centerPacked & 255u),float((centerPacked >> 8u) & 255u))-127.0)/127.0*0.125*vectorStrength;
             else if (z == 65535u)
                 delta = vec2(0.0);
+            if(centerVectorValid){
+                vec2 axis=cameraRay;
+                if(length(axis)<.0001)axis=uv-vec2(.50,.46);
+                axis/=max(length(axis),.00001);
+                delta=axis*clamp(dot(delta,axis),-.065,.065);
+            }
         }
         if ((modernMode == 1u || modernMode == 3u) && protect < 0.999 && length(delta) > 0.00001)
         {
@@ -2904,6 +2911,16 @@ vec4 sbReconstructedScene(vec2 uv,float bias)
                 o_c0.rgb = max(vec3(0.0), o_c0.rgb + (sum / weight - centerColor.rgb) * confidence);
             }
         }
+    }
+    float lensAmount=float((pc.vfRedirect[2].w>>2u)&31u)*.05;
+    if(lensAmount>0.0 && (pc.flags&6144u)==0u){
+        vec2 coord=i_i0.xy;float edge=smoothstep(.30,.68,length(coord-.5));
+        vec2 dimsLens=vec2(textureSize(t2d_0,0));
+        vec2 d=min(vec2(2.5)*lensAmount*edge/dimsLens,max(vec2(0),min(coord,1.0-coord)-.5/dimsLens));
+        vec2 e=vec2(d.x,-d.y);
+        float biasLens=fetchLodBias(0u);
+        vec3 softLens=.25*(texture(t2d_0,coord+d,biasLens).rgb+texture(t2d_0,coord-d,biasLens).rgb+texture(t2d_0,coord+e,biasLens).rgb+texture(t2d_0,coord-e,biasLens).rgb);
+        o_c0.rgb=mix(o_c0.rgb,softLens,.55*edge*lensAmount);
     }
     float ca=float((pc.vfRedirect[2].w >> 25u)&127u)*0.01;
     if(ca>0.0 && (pc.flags & 6144u)==0u){
@@ -12223,7 +12240,7 @@ void main()
             }();
             return diagnostic || video::TemporalLiveEnabled() ||
                 (settings::GetInt(settings::Id::MotionBlurType)==4 || settings::GetInt(settings::Id::MotionBlurType)==5) ||
-                settings::GetBool(settings::Id::ExperimentalAo) || settings::GetBool(settings::Id::AoView);
+                false || false;
         }
         void PrepareVectorImage(bool capture, bool ao)
         {
@@ -13280,7 +13297,7 @@ void main(){
         {
             captureFrame=s_frame;
             captureDepth=CaptureDepthNeeded();
-            captureAo=settings::GetBool(settings::Id::ExperimentalAo)||settings::GetBool(settings::Id::AoView)||std::getenv("NFSMW_AO_COVERAGE_VIEW");
+            captureAo=false||false||std::getenv("NFSMW_AO_COVERAGE_VIEW");
             PrepareVectorImage(captureDepth,captureAo);
         }
         const bool vectorCompose = captureDepth && s_vectorImageWritten &&
@@ -14078,7 +14095,7 @@ void main(){
             color[0]->base == 0 && color[0]->pitch == 1280 && color[0]->width == s_vectorWidth &&
             hostSamples == 1 && depthControl.z_enable && !depthControl.z_write_enable &&
             (key.colorMask & 7u) && (broadAoCapture ? key.blend[0] != ~0u : (key.blend[0] & 0x1FFF1FFFu) == 0x07060706u) &&
-            (settings::GetBool(settings::Id::ExperimentalAo) || aoDiagMode != 0))
+            (false || aoDiagMode != 0))
         {
             pc.flags |= 16u;
             pc.vfRedirect[2][3] = uint32_t(std::clamp(settings::GetInt(settings::Id::AoProtection), 0, 2));
@@ -14103,8 +14120,8 @@ void main(){
                 if (view && view[0] == '1') pc.flags |= 2048u;
                 if (view && view[0] == '2') pc.flags |= 4096u;
                 if (std::getenv("NFSMW_VECTOR_AMPLIFY")) pc.flags |= 8192u;
-                const bool aoView = settings::GetBool(settings::Id::AoView) && !diagnostic;
-                if (settings::GetBool(settings::Id::ExperimentalAo) || aoView) pc.flags |= 16384u;
+                const bool aoView = false && !diagnostic;
+                if (false || aoView) pc.flags |= 16384u;
                 if (aoView) pc.flags |= 16u;
                 if (aoDiagMode != 0 && !diagnostic)
                 {
@@ -14112,8 +14129,9 @@ void main(){
                     pc.flags |= aoDiagMode << 11;
                 }
                 pc.flags |= uint32_t(std::clamp(settings::GetInt(settings::Id::ObjectShutter), 0, 200) / 50) << 26;
-                pc.flags |= uint32_t(std::clamp(settings::GetInt(settings::Id::AoIntensity), 0, 200) / 50) << 29;
+                
                 pc.vfRedirect[2][3] = uint32_t(std::clamp(settings::GetInt(settings::Id::AoProtection), 0, 2));
+                pc.vfRedirect[2][3] |= uint32_t(std::clamp(settings::GetInt(settings::Id::AoIntensity),0,100)/5)<<2;
                 if(settings::GetInt(settings::Id::MotionBlurQuality)>=16) pc.vfRedirect[2][3] |= 16777216u;
                 pc.vfRedirect[2][3] |= uint32_t(std::clamp(settings::GetInt(settings::Id::ChromaticAberration),0,100)) << 25;
                 if ((blurMode == 4 || blurMode == 5) && radialCompose && !diagnostic)
