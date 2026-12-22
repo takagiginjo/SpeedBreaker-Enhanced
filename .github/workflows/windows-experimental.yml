@@ -1,7 +1,7 @@
 name: DLSS experiment - Windows host and add-on
 on:
   push:
-    branches: ['experimental/dlss', 'upgrade/0.2.8', 'experiment/028-vmb2-symmetric-repair', 'experiment/028-vmb2-coverage-ca']
+    branches: ['experimental/dlss', 'upgrade/0.2.8', 'experiment/028-vmb2-symmetric-repair', 'experiment/028-car-lens']
     paths: ['.github/workflows/windows-experimental.yml', 'runtime/gpu/renderer.cpp', 'runtime/user/settings.cpp', 'runtime/video/**']
   workflow_dispatch:
     inputs:
