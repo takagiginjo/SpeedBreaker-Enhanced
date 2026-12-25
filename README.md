@@ -1,3 +1,28 @@
+# SpeedBreaker Enhanced
+
+## Introduction
+
+Unofficial Windows/Vulkan graphical enhancements for **Need for Speed: Most Wanted (2005), Xbox 360 edition**, based on the SpeedBreaker native recompiler. These changes live on the [0.2.8 Optimized experimental branch](https://github.com/takagiginjo/SpeedBreaker-Enhanced/tree/experiment/028-optimized), not the upstream project's releases.
+
+- Original motion blur with selectable 8/16 sample quality; experimental vector motion blur.
+- Enhanced bloom and cinematic depth of field, separate chromatic aberration and peripheral defocus with radius controls, adjustable vignette.
+- Optional native-resolution NVIDIA DLAA with independent sharpening; no DLSS upscaling in the optimized branch.
+- Reused motion history and reduced experimental diagnostic overhead.
+
+## How to install
+
+Use your own legally obtained Xbox 360 disc backup with the upstream install process. For the custom Windows build, see the [matching GitHub Actions workflow](https://github.com/takagiginjo/SpeedBreaker-Enhanced/actions/workflows/windows-experimental.yml) and [optimized branch instructions](https://github.com/takagiginjo/SpeedBreaker-Enhanced/blob/experiment/028-optimized/ENHANCED.md). Back up your existing executable, addons and settings first. Use the matching host and addon; the NVIDIA runtime is not bundled. Do not distribute game files.
+
+## Menus and sliders
+
+In Settings > Graphics, select the original or experimental vector motion blur, 8/16 samples and strength. Adjust CA, defocus and their radius controls independently, plus vignette and enhanced bloom/DOF. Alternative Anti-Aliasing Method selects Original or DLAA, with independent DLAA Sharpness. Experimental effects require in-game testing.
+
+## Acknowledgements
+
+Thanks to [project(u) and the SpeedBreaker contributors](https://github.com/SpeedBreakerProject/speedbreaker), XenonRecomp, SDL, Vulkan, glslang and the NVIDIA SDK contributors. The upstream project, licenses and original credits remain intact. This is an unofficial enhancement branch.
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/speedbreaker-banner-dark.png">
