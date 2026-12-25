@@ -36,10 +36,7 @@ static int Initialize(VkInstance instance, VkPhysicalDevice physical, VkDevice d
         {
             struct Mode { const char* name; NVSDK_NGX_PerfQuality_Value value; };
             const Mode modes[] = {
-                {"DLAA", NVSDK_NGX_PerfQuality_Value_DLAA},
-                {"Quality", NVSDK_NGX_PerfQuality_Value_MaxQuality},
-                {"Balanced", NVSDK_NGX_PerfQuality_Value_Balanced},
-                {"Performance", NVSDK_NGX_PerfQuality_Value_MaxPerf}
+                {"DLAA", NVSDK_NGX_PerfQuality_Value_DLAA}
             };
             const unsigned sizes[][2] = {{1920,1080},{2560,1440},{3840,2160}};
             for (const auto& size : sizes)
@@ -77,10 +74,8 @@ static int TestReconstruction(VkPhysicalDevice physical, VkDevice device,
     VkQueue queue, uint32_t family, uint32_t mode, PFN_vkGetInstanceProcAddr gipa,
     PFN_vkGetDeviceProcAddr gdpa, VkInstance instance, const VkImage* scene=nullptr, const VkImageView* views=nullptr, unsigned sceneW=0, unsigned sceneH=0)
 {
-    if (mode < 1 || mode > 4) return 0;
-    const auto quality = mode == 1 ? NVSDK_NGX_PerfQuality_Value_DLAA :
-        mode == 2 ? NVSDK_NGX_PerfQuality_Value_MaxQuality :
-        mode == 3 ? NVSDK_NGX_PerfQuality_Value_Balanced : NVSDK_NGX_PerfQuality_Value_MaxPerf;
+    if (mode != 1) return 0;
+    const auto quality = NVSDK_NGX_PerfQuality_Value_DLAA;
 #define LOAD(n) auto n = reinterpret_cast<PFN_##n>(gdpa(device, #n)); if (!n) { Log("Missing Vulkan proc %s\n", #n); return 0; }
     LOAD(vkCreateCommandPool); LOAD(vkDestroyCommandPool); LOAD(vkAllocateCommandBuffers);
     LOAD(vkBeginCommandBuffer); LOAD(vkEndCommandBuffer); LOAD(vkResetCommandPool);
@@ -234,8 +229,8 @@ extern "C" __declspec(dllexport) int SB_TestScene(VkPhysicalDevice physical,VkDe
 
 extern "C" __declspec(dllexport) int SB_QueryOptimal(uint32_t mode,uint32_t ow,uint32_t oh,uint32_t* w,uint32_t* h)
 {
- if(mode<1 || mode>4 || !w || !h) return 0;
- const auto quality=mode==1?NVSDK_NGX_PerfQuality_Value_DLAA:mode==2?NVSDK_NGX_PerfQuality_Value_MaxQuality:mode==3?NVSDK_NGX_PerfQuality_Value_Balanced:NVSDK_NGX_PerfQuality_Value_MaxPerf;
+ if(mode!=1 || !w || !h) return 0;
+ const auto quality=NVSDK_NGX_PerfQuality_Value_DLAA;
  NVSDK_NGX_Parameter* params=nullptr;
  auto r=NVSDK_NGX_VULKAN_GetCapabilityParameters(&params);
  if(!NVSDK_NGX_SUCCEED(r)||!params) return 0;
@@ -243,21 +238,21 @@ extern "C" __declspec(dllexport) int SB_QueryOptimal(uint32_t mode,uint32_t ow,u
  r=NGX_DLSS_GET_OPTIMAL_SETTINGS(params,ow,oh,quality,w,h,&mx,&my,&mn,&mm,&sharp);
  NVSDK_NGX_VULKAN_DestroyParameters(params);
  Log("Optimal mode %u: %ux%u -> %ux%u (0x%08x)\n",mode,*w,*h,ow,oh,unsigned(r));
- return NVSDK_NGX_SUCCEED(r) && *w && *h;
+ return NVSDK_NGX_SUCCEED(r) && *w==ow && *h==oh;
 }
 
 extern "C" __declspec(dllexport) int SB_RecordLiveJitterSized(VkDevice device,VkCommandBuffer cmd,
  VkImage color,VkImageView cv,VkImage depth,VkImageView dv,VkImage motion,VkImageView mv,
  VkImage output,VkImageView ov,uint32_t w,uint32_t h,uint32_t mode,uint32_t ow,uint32_t oh,uint64_t frame,float jitterX,float jitterY)
 {
- if(mode<1 || mode>4) return 0;
+ if(mode!=1 || w!=ow || h!=oh) return 0;
  const unsigned index=ow==1920&&oh==1080?0:ow==2560&&oh==1440?1:ow==3840&&oh==2160?2:3;
  if(index>=3) return 0;
  auto& slot=liveSlots[index][mode];
  auto& liveFeature=slot.feature; auto& liveParams=slot.params;
  auto& disabled=slot.disabled; auto& previous=slot.previous; auto& count=slot.count;
  if(disabled) return 0;
- const auto quality=mode==1?NVSDK_NGX_PerfQuality_Value_DLAA:mode==2?NVSDK_NGX_PerfQuality_Value_MaxQuality:mode==3?NVSDK_NGX_PerfQuality_Value_Balanced:NVSDK_NGX_PerfQuality_Value_MaxPerf;
+ const auto quality=NVSDK_NGX_PerfQuality_Value_DLAA;
  if(liveFeature && (w!=slot.w||h!=slot.h)) return 0;
  if(!liveFeature)
  {
@@ -285,6 +280,6 @@ extern "C" __declspec(dllexport) int SB_RecordLiveJitterSized(VkDevice device,Vk
  ep.InRenderSubrectDimensions={w,h};ep.InReset=(!count||frame!=previous+1);ep.InMVScaleX=ep.InMVScaleY=1;ep.InPreExposure=ep.InExposureScale=1;
  auto r=NGX_VULKAN_EVALUATE_DLSS_EXT(cmd,liveFeature,liveParams,&ep);
  if(!NVSDK_NGX_SUCCEED(r)){Log("Live Evaluate failed: 0x%08x\n",unsigned(r));disabled=true;return 0;}
- previous=frame;++count;if(count==1||count%120==0)Log("Live Evaluate success: %llu frames, game frame %llu\n",(unsigned long long)count,(unsigned long long)frame);
+ previous=frame;++count;if(count==1)Log("Live Evaluate success: %llu frames, game frame %llu\n",(unsigned long long)count,(unsigned long long)frame);
  return 1;
 }

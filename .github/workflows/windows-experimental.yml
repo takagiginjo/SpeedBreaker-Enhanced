@@ -1,8 +1,8 @@
 name: DLSS experiment - Windows host and add-on
 on:
   push:
-    branches: ['experimental/dlss', 'upgrade/0.2.8', 'experiment/028-vmb2-symmetric-repair', 'experiment/028-cpu-history']
-    paths: ['.github/workflows/windows-experimental.yml', 'runtime/gpu/renderer.cpp', 'runtime/user/settings.cpp', 'runtime/video/**']
+    branches: ['experimental/dlss', 'upgrade/0.2.8', 'experiment/028-vmb2-symmetric-repair', 'experiment/028-cpu-history', 'experiment/028-optimized']
+    paths: ['.github/workflows/windows-experimental.yml', 'runtime/gpu/renderer.cpp', 'runtime/user/**', 'runtime/video/**', 'addons/dlss/**']
   workflow_dispatch:
     inputs:
       export_private:
@@ -195,7 +195,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cmake -S . --preset windows-clang "-DCMAKE_PREFIX_PATH=$env:SB_DEPS" "-DFFMPEG_XMA=$env:SB_DEPS/ffmpeg-xma" "-DVulkan_INCLUDE_DIR=$env:SB_DEPS/include" "-DSB_BUILD_LABEL=Enhanced Experimental 02"
+          cmake -S . --preset windows-clang "-DCMAKE_PREFIX_PATH=$env:SB_DEPS" "-DFFMPEG_XMA=$env:SB_DEPS/ffmpeg-xma" "-DVulkan_INCLUDE_DIR=$env:SB_DEPS/include" "-DSB_BUILD_LABEL=Enhanced 0.2.8 Optimized EXP"
           cmake --build build/windows --target SpeedBreaker --parallel 2
           $exe = Get-ChildItem build/windows -Recurse -Filter SpeedBreaker.exe | Select-Object -First 1
           if (!$exe) { throw 'SpeedBreaker.exe missing' }
@@ -218,7 +218,7 @@ jobs:
         if: github.event_name == 'push' || inputs.export_private
         uses: actions/upload-artifact@v4
         with:
-          name: SpeedBreaker-DLSS-Probe-01
+          name: SpeedBreaker-028-Optimized-EXP
           path: private-test/
           if-no-files-found: error
           retention-days: 3

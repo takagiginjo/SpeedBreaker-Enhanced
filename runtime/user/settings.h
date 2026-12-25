@@ -48,6 +48,7 @@ namespace settings
         AntiAliasing,
         Scaling,
         TemporalMode,
+        DlaaSharpness,
         AspectRatio,
         Brightness,    // the game's picture (video/display_tone.h)
         DisplayGamma,  // the 360's display gamma ramp (video/display_gamma.h)
@@ -66,13 +67,10 @@ namespace settings
         MotionBlurType,
         MotionBlurQuality,
         ChromaticAberration,
-        ExperimentalAo,
-        AoIntensity,
-        AoProtection,
-        AoView,
-        ObjectShutter, // legacy hidden setting, retained for configuration compatibility
-        ModernMask,
-        ModernFocus,
+        CaRadius,
+        PeripheralDefocus,
+        DefocusRadius,
+        Vignette,
         MotionBlurStrength,
         EnhancedDof,
         ShadowEdges,     // the sun shadow's edges: Smooth (PCF) or Classic (gpu/shadow_auto.h ShadowEdgesSmooth)

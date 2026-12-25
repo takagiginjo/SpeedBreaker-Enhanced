@@ -1,3 +1,15 @@
+# SpeedBreaker Enhanced
+
+Custom experimental Windows/Vulkan enhancements for **Need for Speed: Most Wanted (2005), Xbox 360 edition**, based on SpeedBreaker v0.2.8. The optimized branch offers an 8/16-sample original motion blur, experimental vector blur, improved peripheral defocus, independent CA/defocus radius controls, adjustable vignette, enhanced bloom and DOF, and optional native-resolution DLAA with its own sharpening control.
+
+- [Custom enhancements, settings and limitations](ENHANCED.md)
+- [Custom Windows builds](https://github.com/takagiginjo/SpeedBreaker-Enhanced/actions/workflows/windows-experimental.yml)
+- [Upstream SpeedBreaker project](https://github.com/SpeedBreakerProject/speedbreaker)
+
+The original upstream documentation and credits follow. No game assets are committed in this enhancement branch.
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/speedbreaker-banner-dark.png">

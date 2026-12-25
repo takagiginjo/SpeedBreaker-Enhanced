@@ -4356,20 +4356,7 @@ void main()
         if (s_ngxRequested)
         {
             s_ngxInitialized = s_temporal->initialize(s_instance, s_physical, s_device, vkGetInstanceProcAddr, vkGetDeviceProcAddr);
-            const int requested = std::clamp(settings::GetInt(settings::Id::TemporalMode), 0, 4);
-            const char* modes[] = {"Off", "DLAA", "Quality", "Balanced", "Performance"};
-            // Optional ABI-1 extension, called before any renderer submissions.
-            // Older probe DLLs remain compatible.
-            using TestFn = int (*)(VkPhysicalDevice, VkDevice, VkQueue, uint32_t, uint32_t, PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr, VkInstance);
-            if (s_ngxInitialized && requested != 0 && std::getenv("NFSMW_DLSS_SCENE_TEST") && !std::getenv("NFSMW_DLSS_LIVE"))
-                if (auto test = reinterpret_cast<TestFn>(GetProcAddress(s_temporalModule, "SB_TestReconstruction")))
-                    test(s_physical, s_device, s_queue, s_queueFamily, uint32_t(requested), vkGetInstanceProcAddr, vkGetDeviceProcAddr, s_instance);
-            fprintf(stderr, "[dlss-probe] requested mode %s; evaluation not implemented; existing upscaler retained\n", modes[requested]);
-            if (FILE* f = fopen("DLSS.log", "a"))
-            {
-                fprintf(f, "Requested startup preset: %s (live settings available)\n", modes[requested]);
-                fclose(f);
-            }
+            fprintf(stderr, "[dlaa] initialization %s\n", s_ngxInitialized ? "succeeded" : "unavailable");
         }
 #endif
         if (s_hdrMetadataExt)
@@ -6563,7 +6550,7 @@ void main()
     {
 #ifdef _WIN32
         static const bool enabled=[] { const char* v=std::getenv("NFSMW_DLSS_LIVE"); return !v || v[0]!='0'; }();
-        return enabled && s_ngxInitialized && s_temporalModule && settings::GetInt(settings::Id::TemporalMode)>0;
+        return enabled && s_ngxInitialized && s_temporalModule && settings::GetInt(settings::Id::TemporalMode)==1;
 #else
         return false;
 #endif
@@ -6583,7 +6570,7 @@ void main()
             cache={mode,ow,oh,0,0,false};
             using Query=int (*)(uint32_t,uint32_t,uint32_t,uint32_t*,uint32_t*);
             auto fn=reinterpret_cast<Query>(GetProcAddress(s_temporalModule,"SB_QueryOptimal"));
-            cache.ok=fn && fn(mode,ow,oh,&cache.w,&cache.h) && cache.w>=1280 && cache.h>=720 && cache.w<=3840 && cache.h<=2160;
+            cache.ok=fn && fn(mode,ow,oh,&cache.w,&cache.h) && cache.w==ow && cache.h==oh;
         }
         w=cache.w;h=cache.h;return cache.ok;
 #else
@@ -6595,7 +6582,7 @@ void main()
         VkImage motion,VkImageView mv,VkImage output,VkImageView ov,uint32_t w,uint32_t h,uint32_t ow,uint32_t oh,uint64_t frame,float jitterX,float jitterY)
     {
 #ifdef _WIN32
-        if(!TemporalLiveEnabled()) return false;
+        if(!TemporalLiveEnabled() || w!=ow || h!=oh) return false;
         using Fn=int (*)(VkDevice,VkCommandBuffer,VkImage,VkImageView,VkImage,VkImageView,VkImage,VkImageView,VkImage,VkImageView,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint64_t,float,float);
         auto fn=reinterpret_cast<Fn>(GetProcAddress(s_temporalModule,"SB_RecordLiveJitterSized"));
         return fn && fn(s_device,cmd,color,cv,depth,dv,motion,mv,output,ov,w,h,uint32_t(settings::GetInt(settings::Id::TemporalMode)),ow,oh,frame,jitterX,jitterY)!=0;

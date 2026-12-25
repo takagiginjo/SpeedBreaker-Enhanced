@@ -2418,11 +2418,7 @@ namespace gpu::renderer
             it[j].zw = base + (it[j].zw - base) * strength;
         }
     }
-    if ((pc.vfRedirect[2].w & 1048576u) != 0u)
-    {
-        vec2 delta = vec2(uintBitsToFloat(pc.vfRedirect[0].w),uintBitsToFloat(pc.vfRedirect[1].w));
-        for (int j=0;j<4;++j) it[j] += delta.xyxy;
-    }
+
 )");
                 }
                 if (VectorDebugEnabled())
@@ -2625,11 +2621,12 @@ vec2 sbClipUv(vec4 p)
                 {
                     enhancedSource.insert(mainAt, R"(
 bool sbVectorCached = false;
+bool sbVectorValid = false;
 vec4 sbVectorCachedColor;
 vec4 sbRadialGroup(int first, int last)
 {
 #ifdef SB_VECTOR_HYBRID
-    if ((pc.flags & 512u) != 0u)
+    if ((pc.flags & 512u) != 0u && (!sbVectorCached || sbVectorValid))
     {
         // Every original radial group must see the same symmetric result:
         // otherwise the game's unequal group weights bias the shutter direction.
@@ -2653,8 +2650,8 @@ vec4 sbRadialGroup(int first, int last)
             packed = candidate;
         }
         sbVectorCached = true;
-        sbVectorCachedColor = center;
-        if ((packed & 65535u) != 65535u)
+        sbVectorValid = (packed & 65535u) != 65535u;
+        if (sbVectorValid)
         {
             vec2 v = (vec2(float(packed & 255u), float((packed >> 8u) & 255u)) - 127.0) / 127.0 * 0.125;
             float strength = float((pc.flags >> 16u) & 1023u) * 0.005;
@@ -2683,19 +2680,23 @@ vec4 sbRadialGroup(int first, int last)
                 weight += tapWeight;
             }
             sbVectorCachedColor = sum / weight;
+            return sbVectorCachedColor;
         }
-        return sbVectorCachedColor;
     }
 #endif
-    if ((pc.flags & 1024u) != 0u || (pc.vfRedirect[2].w & 4194304u) != 0u)
+    if ((pc.flags & 1024u) != 0u)
         return texture(t2d_0, i_i0.xy, fetchLodBias(0u));
     vec2 base = i_i0.xy;
     vec2 delta = i_i3.zw - base;
 
     vec4 sum = vec4(0.0);
-    for (int k = first; k < last; ++k)
-        sum += texture(t2d_0, base + delta * (float(k + 1) / 31.0), fetchLodBias(0u));
-    return sum / float(last - first);
+    // The native center plus seven groups: one sample per group (8 total)
+    // or 3 in the first group and 2 in each remaining group (16 total).
+    // Preserve each original group weight and integrate its own ray interval.
+    int n = (pc.vfRedirect[2].w & 16777216u) != 0u ? (first == 0 ? 3 : 2) : 1;
+    for (int k = 0; k < n; ++k)
+        sum += texture(t2d_0, base + delta * ((float(first) + 0.5 + (float(k)+0.5)*float(last-first)/float(n)) / 31.0), fetchLodBias(0u));
+    return sum / float(n);
 }
 )");
                     // Reconstruct the cinematic defocus directly from the full
@@ -2738,26 +2739,51 @@ vec4 sbEnhancedDof(sampler2D original, vec2 uv, float bias)
                     const size_t helperAt=enhancedSource.find("vec4 sbRadialGroup(");
                     if(helperAt!=std::string::npos)
                         enhancedSource.insert(helperAt,R"(
-vec4 sbReconstructedScene(vec2 uv,float bias)
+vec4 sbSceneBase(vec2 uv,float bias)
 {
     if ((pc.vfRedirect[2].w & 2097152u) == 0u)
         return texture(t2d_0,uv,bias);
-    ivec2 n=textureSize(t2d_0,0);
-    if (all(lessThanEqual(abs(uv-i_i0.xy),vec2(0.000001))))
-        return texelFetch(t2d_0,clamp(ivec2(gl_FragCoord.xy),ivec2(0),n-1),0);
     return textureLod(t2d_0,uv,0.0);
 }
-)");
-                    // Diagnostic visual treatment isolation. The radial groups
-                    // can be neutralized without changing the user's MB setting.
-                    // A raw center reference still goes through the same target,
-                    // resolves, HUD and presenter as the normal composite.
-                    const std::string outMarker="o_c0 = o_color[0];";
-                    const size_t outAt=enhancedSource.find(outMarker);
-                    if(outAt!=std::string::npos)
-                        enhancedSource.insert(outAt+outMarker.size(),R"(
-    if ((pc.vfRedirect[2].w & 8388608u) != 0u)
-        o_c0.rgb = texelFetch(t2d_0,clamp(ivec2(gl_FragCoord.xy),ivec2(0),textureSize(t2d_0,0)-1),0).rgb;
+vec4 sbReconstructedScene(vec2 uv,float bias)
+{
+    vec4 center=sbSceneBase(uv,bias);
+    uint lens=pc.vfRedirect[2].w;
+    if ((lens & (127u | (127u<<25u))) == 0u && ((lens & 2097152u) == 0u || (pc.vfRedirect[3].w & 127u) == 0u)) return center;
+    vec2 pixel=1.0/vec2(textureSize(t2d_0,0));
+    float edge=length(uv-0.5);
+    float soft=float(lens&127u)*0.01*smoothstep(0.30,0.68,edge);
+    float radius=float((lens>>7u)&127u)*0.01*5.0;
+    if(soft>0.001 && radius>0.0)
+    {
+        vec2 d=pixel*radius*soft;
+        vec4 sum=center*4.0;
+        sum+=2.0*(sbSceneBase(uv+vec2(d.x,0),bias)+sbSceneBase(uv-vec2(d.x,0),bias)
+                 +sbSceneBase(uv+vec2(0,d.y),bias)+sbSceneBase(uv-vec2(0,d.y),bias));
+        sum+=sbSceneBase(uv+d,bias)+sbSceneBase(uv-d,bias)
+            +sbSceneBase(uv+vec2(d.x,-d.y),bias)+sbSceneBase(uv+vec2(-d.x,d.y),bias);
+        center=mix(center,sum/16.0,soft);
+    }
+    float ca=float((lens>>25u)&127u)*0.01;
+    float start=0.50*(1.0-float((lens>>14u)&127u)*0.01);
+    if(ca>0.0 && edge>start)
+    {
+        vec2 r=uv-0.5;
+        vec2 o=r*dot(r,r)*0.006*ca*smoothstep(start,start+0.20,edge);
+        vec3 raw=sbSceneBase(uv,bias).rgb;
+        center.r=max(0.0,center.r+sbSceneBase(uv+o,bias).r-raw.r);
+        center.b=max(0.0,center.b+sbSceneBase(uv-o,bias).b-raw.b);
+    }
+    float sharp=float(pc.vfRedirect[3].w&127u)*0.01;
+    if((lens&2097152u)!=0u && sharp>0.0)
+    {
+        vec3 raw=sbSceneBase(uv,bias).rgb;
+        vec3 mean=0.25*(sbSceneBase(uv+vec2(pixel.x,0),bias).rgb+sbSceneBase(uv-vec2(pixel.x,0),bias).rgb
+                      +sbSceneBase(uv+vec2(0,pixel.y),bias).rgb+sbSceneBase(uv-vec2(0,pixel.y),bias).rgb);
+        center.rgb=max(vec3(0.0),center.rgb+clamp(raw-mean,vec3(-0.12),vec3(0.12))*sharp);
+    }
+    return center;
+}
 )");
                     glsl = &enhancedSource;
                 }
@@ -2776,275 +2802,9 @@ vec4 sbReconstructedScene(vec2 uv,float bias)
                     {
                         vectorSource.replace(out, output.size(), R"(
     o_c0 = o_color[0];
-    #ifdef SB_VECTOR_COMPOSE_DEBUG
-    // Modern: replace the stock depth-mask-weighted radial contribution with
-    // a separate depth-aware radial gather. Keep the game's remaining composite.
-    uint modernMode = (pc.vfRedirect[2].w >> 8u) & 3u;
-    if (modernMode != 0u)
-    {
-        vec2 uv = i_i0.xy;
-        uint z = sbVelocityAt(uv) >> 16u;
-        uvec2 carDepth = sbModernCarDepth();
-        float protect = sbModernProtect(uv, z, carDepth.x, carDepth.y);
-        vec2 cameraRay=i_i3.zw-uv;
-        vec2 delta = cameraRay;
-        uint centerPacked = sbVelocityAt(uv);
-        bool centerVectorValid = (centerPacked & 65535u) != 65535u;
-        float vectorStrength = float((pc.flags >> 16u)&1023u)*0.005;
-        if (modernMode == 3u) {
-            // Use captured vectors where available. Missing history on a
-            // depth-valid surface falls back to the game's camera/radial ray.
-            if (centerVectorValid)
-                delta = -(vec2(float(centerPacked & 255u),float((centerPacked >> 8u) & 255u))-127.0)/127.0*0.125*vectorStrength;
-            else if (z == 65535u)
-                delta = vec2(0.0);
-            if(centerVectorValid){
-                vec2 axis=cameraRay;
-                if(length(axis)<.0001)axis=uv-vec2(.50,.46);
-                axis/=max(length(axis),.00001);
-                delta=axis*clamp(dot(delta,axis),-.065,.065);
-            }
-        }
-        if ((modernMode == 1u || modernMode == 3u) && protect < 0.999 && length(delta) > 0.00001)
-        {
-            vec3 center = texture(t2d_0, uv, fetchLodBias(0u)).rgb;
-            vec3 sum = center;
-            float weight = 1.0;
-            float rayLength = length(delta);
-            int taps=(pc.vfRedirect[2].w & 16777216u)!=0u?16:8;
-            for (int k = 1; k < taps; ++k)
-            {
-                // Symmetric around the center, with one extra center sample.
-                float t = modernMode==3u ? float(k)/float(taps)-0.5 : float(k)/float(taps-1);
-                vec2 raw = uv + delta * t;
-                if (modernMode==3u && (any(lessThan(raw,vec2(0.0))) || any(greaterThan(raw,vec2(1.0))))) continue;
-                vec2 p = clamp(raw, vec2(0.0), vec2(1.0));
-                uint tapPacked = sbVelocityAt(p);
-                uint tap = tapPacked >> 16u;
-                // Permit foliage/sky silhouette integration while retaining
-                // stronger rejection close to the protected car.
-                float sameSurface = 0.0;
-                if (z == 65535u || tap == 65535u)
-                    sameSurface = z == tap ? 1.0 : 0.0;
-                else
-                {
-                    float tolerance = clamp(384.0 + (all(equal(raw,p)) ? rayLength*abs(t) : length(p-uv))*32768.0, 384.0, 3072.0);
-                    sameSurface = 1.0 - smoothstep(tolerance*0.5, tolerance, abs(float(tap)-float(z)));
-                }
-                float tapProtect = sbModernProtect(p, tap, carDepth.x, carDepth.y);
-                float boundary = max(protect, tapProtect);
-                float w = mix(mix(0.82, 1.0, sameSurface), sameSurface, boundary);
-                w *= 1.0 - max(0.0, tapProtect-protect);
-                if (modernMode == 3u) {
-                    w *= 1.0 - 0.9 * abs(t);
-                    if (centerVectorValid && (tapPacked & 65535u) != 65535u) {
-                        vec2 tv = -(vec2(float(tapPacked & 255u),float((tapPacked >> 8u) & 255u))-127.0)/127.0*0.125*vectorStrength;
-                        vec2 dims = vec2(textureSize(t2d_0,0));
-                        float mismatch = length((tv-delta)*dims);
-                        float limit = 1.5 + 0.20*max(length(tv*dims),length(delta*dims));
-                        w *= 1.0-smoothstep(limit,3.0*limit,mismatch);
-                    }
-                }
-                if (w > 0.0) { sum += texture(t2d_0, p, fetchLodBias(0u)).rgb * w; weight += w; }
-            }
-            vec3 blurred = sum / weight;
-            if (modernMode != 3u && (pc.vfRedirect[2].w & 1024u) != 0u)
-                o_c0.rgb = max(vec3(0.0), o_c0.rgb + (blurred - center) * (1.0 - protect));
-            else
-            {
-                // Estimate the scene-to-composite gain locally. Preserve additive
-                // bloom and avoid injecting unscaled raw-scene differences.
-                const vec3 luma = vec3(0.2126,0.7152,0.0722);
-                float gain = clamp(dot(o_c0.rgb,luma)/max(dot(center,luma),0.08),0.0,1.5);
-                vec3 residual = o_c0.rgb - center * gain;
-                vec3 replacement = residual + blurred * gain;
-                o_c0.rgb = max(vec3(0.0),mix(o_c0.rgb, replacement, 1.0 - protect));
-            }
-        }
-    }
-    // Independent residual blur, after the original radial combine.
-    float sbShutter = float((pc.flags >> 26u) & 7u) * 0.5;
-    if ((pc.flags & 32768u) != 0u && sbShutter > 0.0)
-    {
-        vec2 uv = i_i0.xy;
-        uint packed = sbVelocityAt(uv);
-        if ((packed & 65535u) != 65535u && (packed >> 16u) < 65535u)
-        {
-            vec2 v = (vec2(float(packed & 255u), float((packed >> 8u) & 255u)) - 127.0) / 127.0 * 0.125;
-            float radialScale = max(float((pc.flags >> 16u) & 1023u) * 0.01, 0.01);
-            // Radial displacement is artistic, not a physical camera vector.
-            // Never manufacture motion on a nearly stationary screen-space pixel.
-            float rawSpeed = length(v);
-            vec2 cameraEstimate = (i_i3.zw - uv) / radialScale;
-            cameraEstimate *= min(1.0, rawSpeed / max(length(cameraEstimate), 0.00001));
-            // Subtract only the component explained by the stock radial direction.
-            // Do not cancel tangential motion from passing traffic or rotating wheels.
-            vec2 radial = uv - vec2(0.5);
-            vec2 dir = radial / max(length(radial), 0.00001);
-            float explained = min(max(dot(v, dir), 0.0), length(cameraEstimate));
-            vec2 residual = v - dir * explained;
-            float confidence = smoothstep(0.0006, 0.0025, rawSpeed)
-                             * smoothstep(0.0006, 0.003, length(residual));
-            if (confidence > 0.0)
-            {
-                vec2 extra = residual * sbShutter * 2.0;
-                extra *= min(1.0, min(min(0.075, 0.05 * sbShutter), rawSpeed * sbShutter * 2.0) / max(length(extra), 0.00001));
-                vec4 centerColor = texture(t2d_0, uv, fetchLodBias(0u));
-                vec3 sum = centerColor.rgb;
-                float weight = 1.0;
-                for (int k = 1; k < 32; ++k)
-                {
-                    vec2 p = clamp(uv - extra * (float(k) / 31.0), vec2(0.0), vec2(1.0));
-                    uint q = sbVelocityAt(p);
-                    float dz = abs(float(q >> 16u) - float(packed >> 16u));
-                    float w = (q & 65535u) != 65535u ? 1.0 - smoothstep(128.0, 768.0, dz) : 0.0;
-                    if (w > 0.0)
-                    {
-                        vec2 tapV = (vec2(float(q & 255u), float((q >> 8u) & 255u)) - 127.0) / 127.0 * 0.125;
-                        w *= 1.0 - smoothstep(0.004, 0.016, length(tapV - v));
-                        if (w > 0.0)
-                        {
-                            sum += texture(t2d_0, p, fetchLodBias(0u)).rgb * w;
-                            weight += w;
-                        }
-                    }
-                }
-                o_c0.rgb = max(vec3(0.0), o_c0.rgb + (sum / weight - centerColor.rgb) * confidence);
-            }
-        }
-    }
-    float lensAmount=float((pc.vfRedirect[2].w>>2u)&31u)*.05;
-    if(lensAmount>0.0 && (pc.flags&6144u)==0u){
-        vec2 coord=i_i0.xy;float edge=smoothstep(.30,.68,length(coord-.5));
-        vec2 dimsLens=vec2(textureSize(t2d_0,0));
-        vec2 d=min(vec2(2.5)*lensAmount*edge/dimsLens,max(vec2(0),min(coord,1.0-coord)-.5/dimsLens));
-        vec2 e=vec2(d.x,-d.y);
-        float biasLens=fetchLodBias(0u);
-        vec3 softLens=.25*(texture(t2d_0,coord+d,biasLens).rgb+texture(t2d_0,coord-d,biasLens).rgb+texture(t2d_0,coord+e,biasLens).rgb+texture(t2d_0,coord-e,biasLens).rgb);
-        o_c0.rgb=mix(o_c0.rgb,softLens,.55*edge*lensAmount);
-    }
-    float ca=float((pc.vfRedirect[2].w >> 25u)&127u)*0.01;
-    if(ca>0.0 && (pc.flags & 6144u)==0u){
-        vec2 uv=i_i0.xy,r=uv-0.5,o=r*dot(r,r)*0.003*ca;
-        vec3 center=texture(t2d_0,uv,fetchLodBias(0u)).rgb;
-        o_c0.r=max(0.0,o_c0.r+texture(t2d_0,clamp(uv+o,vec2(0),vec2(1)),fetchLodBias(0u)).r-center.r);
-        o_c0.b=max(0.0,o_c0.b+texture(t2d_0,clamp(uv-o,vec2(0),vec2(1)),fetchLodBias(0u)).b-center.b);
-    }
-    // AO diagnostic modes reuse the vector view bits only when AO view bit is set.
-    uint sbAoDiag = (pc.flags & 16u) != 0u ? (pc.flags & 6144u) : 0u;
-    // Experimental depth-neighbour occlusion, not the original game AO.
-    if ((pc.flags & 16384u) != 0u && ((pc.flags & 6144u) == 0u || sbAoDiag == 6144u))
-    {
-        vec2 uv = i_i0.xy;
-        uint center = sbVelocityAt(uv) >> 16u;
-        if (center < 65535u)
-        {
-            vec2 stepUV = 1.0 / vec2(imageSize(sbVelocityImage));
-            // Estimate local planar depth gradient using the less discontinuous
-            // one-sided derivative on each axis. Invalid neighbours are ignored.
-            vec2 slope = vec2(0.0);
-            for (int axis = 0; axis < 2; ++axis)
-            {
-                vec2 e = axis == 0 ? vec2(stepUV.x, 0.0) : vec2(0.0, stepUV.y);
-                uint lo = sbVelocityAt(uv - e) >> 16u;
-                uint hi = sbVelocityAt(uv + e) >> 16u;
-                float dl = lo < 65535u ? float(center) - float(lo) : 65535.0;
-                float dh = hi < 65535u ? float(hi) - float(center) : 65535.0;
-                float g = abs(dl) < abs(dh) ? dl : dh;
-                slope[axis] = abs(g) < 512.0 ? g : 0.0;
-            }
-            float occ = 0.0;
-            float nearSky = 0.0;
-            for (int j = 0; j < 8; ++j)
-            {
-                float a = float(j & 3) * 1.5707963268 + (j >= 4 ? 0.7853981634 : 0.0);
-                float radius = j < 4 ? 3.0 : 8.0;
-                vec2 offset = vec2(cos(a), sin(a)) * radius;
-                uint z = sbVelocityAt(uv + offset * stepUV) >> 16u;
-                if (z < 65535u)
-                {
-                    float d = float(center) + dot(slope, offset) - float(z);
-                    occ += smoothstep(24.0, 160.0, d) * (1.0 - smoothstep(384.0, 1024.0, d));
-                    // A far discontinuity is not a local contact surface.
-                    nearSky += smoothstep(1024.0, 4096.0, float(z) - float(center));
-                }
-                else nearSky += 1.0;
-            }
-            // Suppress occlusion near missing/far depth (rooflines and foliage),
-            // without blurring the depth buffer or altering its velocity users.
-            float edgeConfidence = 1.0 - smoothstep(0.0, 2.0, nearSky);
-            float ao = clamp(0.40 * occ / 8.0 * edgeConfidence * float((pc.flags >> 29u) & 7u) * 0.5, 0.0, 0.95);
-            if ((pc.flags & 16u) != 0u && sbAoDiag == 0u) o_c0 = vec4(vec3(1.0 - ao), 1.0);
-            else
-            {
-                ivec2 n = imageSize(sbCoverageImage);
-                uint c = imageLoad(sbCoverageImage, clamp(ivec2(uv * vec2(n)), ivec2(0), n - 1)).r;
-                // Reject coverage hidden by later opaque geometry.
-                float coverage = (c != 0xffffffffu && (c >> 16u) <= center + 2u)
-                    ? 1.0 - float(c & 65535u) / 65535.0 : 0.0;
-                // Optical depths add; transmittances multiply. Nearest depth remains a coarse visibility gate.
-                if (coverage > 0.0)
-                {
-                    uint protection = pc.vfRedirect[2].w & 3u;
-                    if (protection == 2u) coverage = 1.0;
-                    else
-                    {
-                        uint optical = imageLoad(sbOpacityImage, clamp(ivec2(uv * vec2(n)), ivec2(0), n - 1)).r;
-                        coverage = 1.0 - exp(-float(optical) / 4096.0);
-                        if (protection == 1u) coverage = 1.0 - pow(1.0 - coverage, 4.0);
-                    }
-                }
-                // Hard exclusion uses raw coverage deliberately, bypassing depth rejection.
-                if (sbAoDiag == 6144u) coverage = c != 0xffffffffu ? 1.0 : 0.0;
-                o_c0.rgb *= 1.0 - ao * (1.0 - coverage);
-            }
-        }
-    }
-    if (sbAoDiag == 2048u || sbAoDiag == 4096u)
-    {
-        ivec2 n = imageSize(sbCoverageImage);
-        uint c = imageLoad(sbCoverageImage, clamp(ivec2(i_i0.xy * vec2(n)), ivec2(0), n - 1)).r;
-        uint center = sbVelocityAt(i_i0.xy) >> 16u;
-        bool captured = c != 0xffffffffu;
-        bool accepted = captured && center < 65535u && (c >> 16u) <= center + 2u;
-        o_c0 = vec4(vec3((sbAoDiag == 2048u ? captured : accepted) ? 1.0 : 0.0), 1.0);
-    }
-    if ((pc.flags & 16u) != 0u && sbAoDiag == 0u && (sbVelocityAt(i_i0.xy) >> 16u) == 65535u) o_c0 = vec4(1,0,1,1);
-    // Show the actual foreground rejection hypothesis, after AO diagnostics.
-    if (modernMode == 2u)
-    {
-        vec2 uv = i_i0.xy;
-        uint z = sbVelocityAt(uv) >> 16u;
-        uvec2 carDepth = sbModernCarDepth();
-        o_c0 = z == 65535u ? vec4(1,0,1,1) : vec4(vec3(sbModernProtect(uv,z,carDepth.x,carDepth.y)),1);
-    }
-    if ((pc.flags & 512u) != 0u && (pc.flags & 6144u) != 0u && sbAoDiag == 0u)
-    {
-        uint q = sbVelocityAt(i_i0.xy);
-        bool valid = (q & 65535u) != 65535u;
-        vec2 v = (vec2(float(q & 255u), float((q >> 8u) & 255u)) - 127.0) / 127.0;
-        if ((pc.flags & 2048u) != 0u)
-            o_c0 = valid ? vec4(0.5 + clamp(v * 8.0, -0.5, 0.5), 0.5, 1.0) : vec4(1,0,1,1);
-        else
-            o_c0 = valid ? vec4(0,1,0,1) : vec4(1,0,0,1);
-    }
-    #else
-    // Nearest alpha-blended fragment, depth packed with inverse coverage.
-    if ((pc.flags & 16u) != 0u)
-    {
-        ivec2 p = ivec2(gl_FragCoord.xy);
-        if (all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, imageSize(sbCoverageImage))))
-        {
-            float alpha = clamp(o_c0.a, 0.0, 1.0);
-            if (alpha > 0.01)
-            {
-                uint z = uint(clamp(gl_FragCoord.z, 0.0, 1.0) * 65534.0);
-                imageAtomicMin(sbCoverageImage, p, (z << 16u) | uint(round((1.0 - alpha) * 65535.0)));
-                if ((pc.vfRedirect[2].w & 3u) != 2u)
-                    imageAtomicAdd(sbOpacityImage, p, uint(round(-log(max(1.0 - alpha, 0.001)) * 4096.0)));
-            }
-        }
-    }
+    #ifdef SB_ENHANCED_COMPOSE
+    float vignette = float((pc.vfRedirect[3].w >> 8u) & 127u) * 0.01;
+    o_c0.rgb *= 1.0 - 0.55 * vignette * smoothstep(0.25, 0.70, length(i_i0.xy - 0.5));
     #endif
     if ((pc.flags & 256u) != 0u)
     {
@@ -3068,52 +2828,15 @@ vec4 sbReconstructedScene(vec2 uv,float bias)
                         vectorSource.insert(decl, R"(
 #define SB_VECTOR_HYBRID
 layout(set = 1, binding = 126, r32ui) uniform uimage2D sbVelocityImage;
-layout(set = 1, binding = 125, r32ui) uniform uimage2D sbCoverageImage;
-layout(set = 1, binding = 124, r32ui) uniform uimage2D sbOpacityImage;
 layout(location = 16) in vec2 sbVelocity;
 uint sbVelocityAt(vec2 uv)
 {
     ivec2 n = imageSize(sbVelocityImage);
     return imageLoad(sbVelocityImage, clamp(ivec2(uv * vec2(n)), ivec2(0), n - 1)).r;
 }
-float sbModernProtect(vec2 uv, uint z, uint nearZ, uint farZ)
-{
-    if (z == 65535u || nearZ == 65535u || farZ == 65535u) return 0.0;
-    float x = abs(uv.x - 0.5);
-    if (x >= 0.295 || uv.y <= 0.27 || uv.y >= 0.84) return 0.0;
-    float width = mix(0.075, 0.115, smoothstep(0.56, 0.69, uv.y));
-    float shape = (1.0 - smoothstep(width, width + 0.035, x))
-                * smoothstep(0.49, 0.55, uv.y)
-                * (1.0 - smoothstep(0.78, 0.815, uv.y));
-    float front = smoothstep(float(nearZ)-384.0, float(nearZ)-96.0, float(z));
-    float back = 1.0 - smoothstep(float(farZ)+128.0, float(farZ)+640.0, float(z));
-    float car = shape * front * back;
-    float focus = float((pc.vfRedirect[2].w >> 11u) & 127u) * 0.01;
-    // The forward-road corridor belongs to Modern mode only.
-    if (((pc.vfRedirect[2].w >> 8u) & 3u) == 3u) focus = 0.0;
-    // Smooth forward corridor, narrower near the horizon, wider near
-    // the car, fading out below its bumper. No rectangular road patch.
-    float halfWidth = mix(0.055, 0.23, smoothstep(0.37, 0.73, uv.y)) * focus;
-    float side = 1.0 - smoothstep(halfWidth * 0.55, halfWidth + 0.065, x);
-    float longitudinal = smoothstep(0.27, 0.42, uv.y) *
-                         (1.0 - smoothstep(0.68, 0.84, uv.y));
-    float corridor = focus > 0.0 ? side * longitudinal : 0.0;
-    // Car mask's lower section must not protect a wide strip of road.
-    float narrow = 1.0 - smoothstep(0.085, 0.125, x);
-    car *= mix(1.0, narrow, smoothstep(0.63, 0.73, uv.y));
-    return max(car, corridor);
-}
-uvec2 sbModernCarDepth()
-{
-    uint bumper = sbVelocityAt(vec2(0.50,0.73)) >> 16u;
-    uint cabin = sbVelocityAt(vec2(0.50,0.59)) >> 16u;
-    // Guard against a reference that lands on sky or distant road.
-    if (bumper == 65535u) return uvec2(65535u);
-    if (cabin == 65535u || abs(float(cabin)-float(bumper)) > 4096.0) cabin = bumper;
-    return uvec2(min(bumper,cabin), max(bumper,cabin));
-}
+
 )");
-                        if (helper != std::string::npos) vectorSource.insert(decl, "#define SB_VECTOR_COMPOSE_DEBUG\n");
+                        if (helper != std::string::npos) vectorSource.insert(decl, "#define SB_ENHANCED_COMPOSE\n");
                         glsl = &vectorSource;
                     }
                     else
@@ -3134,7 +2857,7 @@ uvec2 sbModernCarDepth()
                 fprintf(stderr, "[vector-debug] fragment variant failed: %s\n", log.c_str());
             if (spirv.empty() && glsl == &enhancedSource)
             {
-                fprintf(stderr, "[enhanced] 32-tap variant failed; using original pixel shader\\n");
+                fprintf(stderr, "[enhanced] radial variant failed; using original pixel shader\\n");
                 log.clear();
                 spirv = CompileGlsl(ps.info.glsl, GLSLANG_STAGE_FRAGMENT, log, preamble);
             }
@@ -3252,8 +2975,6 @@ uvec2 sbModernCarDepth()
                 }
             if (VectorHybridEnabled())
             {
-                bindings.push_back({ 124, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr });
-                bindings.push_back({ 125, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr });
                 bindings.push_back({ 126, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr });
             }
             if (uiMask)
@@ -4721,39 +4442,10 @@ uvec2 sbModernCarDepth()
             Image image{}; uint32_t width=0,height=0,base=0,bytes=0,endian=0,format=0;
             bool swap=false; uint64_t frame=~uint64_t(0),sequence=0;
         } s_fullCompositeSnapshot;
-        // Diagnostic presentation sources: 0 normal, 1 raw NGX output,
-        // 2 scene composite before HUD. Never change guest resolves.
-        int DlssScanlineStage()
-        {
-            static const int stage=[] {const char* v=std::getenv("NFSMW_DLSS_SCANLINE_STAGE");return v?std::clamp(std::atoi(v),0,2):0;}();
-            return stage;
-        }
-        Image s_dlssRawDiagnostic{},s_dlssPreHudDiagnostic{};
-        uint32_t s_dlssRawW=0,s_dlssRawH=0,s_dlssPreHudW=0,s_dlssPreHudH=0;
-        uint64_t s_dlssRawFrame=~uint64_t(0),s_dlssPreHudFrame=~uint64_t(0);
-        std::map<std::pair<uint32_t,uint32_t>,Image> s_dlssPreHudImages;
         bool FullCompositeEnabled()
         {
             static const bool on=[] {const char* v=std::getenv("NFSMW_DLSS_FULL_COMPOSITE");return v&&v[0]=='1';}();
             return on;
-        }
-        // Bounded opt-in trace: sample up to 12 composite frames, one every
-        // 120 frames. Log command order without GPU readbacks or new barriers.
-        FILE* s_dlssFrameTrace=nullptr;
-        uint64_t s_dlssTraceFrame=~uint64_t(0);
-        unsigned s_dlssTraceFrames=0, s_dlssTraceEvents=0;
-        bool DlssTraceActive()
-        {
-            return s_dlssFrameTrace && s_dlssTraceFrame==s_frame && s_dlssTraceEvents<4096;
-        }
-        void BeginDlssFrameTrace(uint32_t w,uint32_t h,uint32_t ow,uint32_t oh)
-        {
-            static const bool enabled=[] {const char* v=std::getenv("NFSMW_DLSS_FRAME_TRACE");return v&&v[0]=='1';}();
-            if(!enabled||s_frame%120!=0||s_dlssTraceFrame==s_frame||s_dlssTraceFrames>=12) return;
-            if(!s_dlssFrameTrace) s_dlssFrameTrace=fopen("DLSSFrameTrace.log","w");
-            if(!s_dlssFrameTrace) return;
-            s_dlssTraceFrame=s_frame; ++s_dlssTraceFrames; s_dlssTraceEvents=0;
-            fprintf(s_dlssFrameTrace,"BEGIN frame=%llu input=%ux%u output=%ux%u\n",(unsigned long long)s_frame,w,h,ow,oh);
         }
         void CompositeBlit(const Image& src,uint32_t sw,uint32_t sh,const Image& dst,uint32_t dw,uint32_t dh)
         {
@@ -4770,7 +4462,7 @@ uvec2 sbModernCarDepth()
             EndPass(); Begin(); FullBarrier();
             auto* guest=s_fullCompositeGuest;
             auto& rt=s_fullCompositeTarget;
-            if(DlssTraceActive()) fprintf(s_dlssFrameTrace,"%u FINISH target=%u host=%ux%u guest=%ux%u\n",++s_dlssTraceEvents,guest->base,rt.width,rt.height,guest->width,guest->height);
+
             CompositeBlit(rt.image,rt.width,rt.height,guest->image,guest->width,guest->height);
             FullBarrier();
             guest->areaFrame=~uint64_t(0);guest->cut=false;guest->wholeArea=true;
@@ -4806,8 +4498,7 @@ uvec2 sbModernCarDepth()
             CompositeBlit(guest->image,guest->width,guest->height,rt.image,rt.width,rt.height);
             FullBarrier();++s_stateEpoch;
             s_fullCompositeGuest=guest;s_fullCompositeFrame=s_frame;
-            BeginDlssFrameTrace(guest->width,guest->scale.y.Size(720),ow,oh);
-            if(DlssTraceActive()) fprintf(s_dlssFrameTrace,"%u PROMOTE target=%u pitch=%u host=%ux%u\n",++s_dlssTraceEvents,guest->base,guest->pitch,rt.width,rt.height);
+
             if(s_frame%120==0)fprintf(stderr,"[full-composite] promoted base %u: %ux%u -> %ux%u\n",guest->base,guest->width,guest->scale.y.Size(720),ow,oh);
             return true;
         }
@@ -4828,21 +4519,8 @@ uvec2 sbModernCarDepth()
             VkImageCopy copy{};copy.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.dstSubresource=copy.srcSubresource;copy.extent={w,h,1};
             vkCmdCopyImage(s_cmd,rt.image.image,VK_IMAGE_LAYOUT_GENERAL,image.image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
             FullBarrier();
-            if(DlssScanlineStage()==2 && s_dlssPreHudFrame!=s_frame)
-            {
-                auto& pre=s_dlssPreHudImages[{w,h}];
-                if(!pre.view)
-                {
-                    pre=CreateImage(VK_IMAGE_TYPE_2D,VK_FORMAT_R8G8B8A8_UNORM,{w,h,1},1,VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,VK_IMAGE_VIEW_TYPE_2D,VK_IMAGE_ASPECT_COLOR_BIT);
-                    ToGeneral(pre.image,VK_IMAGE_ASPECT_COLOR_BIT,1);
-                }
-                FullBarrier();
-                vkCmdCopyImage(s_cmd,image.image,VK_IMAGE_LAYOUT_GENERAL,pre.image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
-                FullBarrier();
-                s_dlssPreHudDiagnostic=pre;s_dlssPreHudW=w;s_dlssPreHudH=h;s_dlssPreHudFrame=s_frame;
-            }
             s_fullCompositeSnapshot={image,w,h,base,bytes,endian,format,swap,s_frame,0};
-            if(DlssTraceActive()) fprintf(s_dlssFrameTrace,"%u SNAPSHOT base=%08X bytes=%u format=%u endian=%u swap=%u\n",++s_dlssTraceEvents,base,bytes,format,endian,unsigned(swap));
+
         }
 
         // Levels 2-3 (see s_passBarrier): before a draw whose vertex shader may
@@ -9213,8 +8891,7 @@ void main()
                 : uint32_t(destInfo.copy_dest_format);
             bool copy = copyControl.copy_command == xenos::CopyCommand::kRaw ||
                 copyControl.copy_command == xenos::CopyCommand::kConvert;
-            if(DlssTraceActive())
-                fprintf(s_dlssFrameTrace,"%u RESOLVE src=%u depth=%d pitch=%u dest=%08X destPitch=%u rect=%d,%d,%d,%d format=%u endian=%u swap=%u control=%08X clearColor=%u clearDepth=%u active=%d lineage=%d\n",++s_dlssTraceEvents,source?source->base:~0u,int(depthSource),pitch,destBase,unsigned(destPitch.copy_dest_pitch),int(r.x0),int(r.y0),int(r.x1),int(r.y1),format,unsigned(destInfo.copy_dest_endian),unsigned(destInfo.copy_dest_swap),unsigned(copyControl.value),unsigned(copyControl.color_clear_enable),unsigned(copyControl.depth_clear_enable),int(s_fullCompositeGuest&&source==s_fullCompositeGuest),int(s_fullCompositeResolvedGuest&&source==s_fullCompositeResolvedGuest));
+
             bool fullSnapshot=false;
             bool retainComposite=false;
             const bool carryComposite = s_fullCompositeResolvedGuest && source==s_fullCompositeResolvedGuest && s_fullCompositeSnapshot.frame==s_frame && s_fullCompositeSnapshot.sequence && s_fullCompositeSnapshot.sequence==writewatch::WriteSequence(s_fullCompositeSnapshot.base,s_fullCompositeSnapshot.bytes);
@@ -9244,7 +8921,7 @@ void main()
                     retainComposite=s_fullCompositeGuest && source==s_fullCompositeGuest &&
                         s_fullCompositeFrame==s_frame && !copyControl.color_clear_enable && !copyControl.depth_clear_enable;
                     if(retainComposite && s_frame%120==0) fprintf(stderr,"[full-composite] retained across intermediate resolve %08X\n",destBase);
-                    if(DlssTraceActive()) fprintf(s_dlssFrameTrace,"%u RESOLVE_LIFETIME retain=%d dest=%08X\n",++s_dlssTraceEvents,int(retainComposite),destBase);
+
                     if(s_frame%120==0) fprintf(stderr,"[full-composite] snapshot base=%08X bytes=%u format=%u endian=%u swap=%u frame=%llu\n",s_fullCompositeSnapshot.base,s_fullCompositeSnapshot.bytes,format,unsigned(destInfo.copy_dest_endian),unsigned(destInfo.copy_dest_swap),(unsigned long long)s_frame);
                 }
                 else if(s_frame%120==0) fprintf(stderr,"[full-composite] resolve rejected copy=%d base=%08X rect=%d,%d,%d,%d shift=%d,%d pitch=%u format=%u array=%u bias=%u\n",int(copy),destBase,int(r.x0),int(r.y0),int(r.x1),int(r.y1),int(sx),int(sy),unsigned(destPitch.copy_dest_pitch),format,unsigned(destInfo.copy_dest_array),unsigned(destInfo.copy_dest_exp_bias));
@@ -9842,7 +9519,7 @@ void main()
                                     siblings.push_back(q);
                     }
                     uint64_t written = writewatch::MarkWritten(rangeBase, rangeBytes, writewatch::Writer::kResolve, rc.destBase);
-                    if(DlssTraceActive()) fprintf(s_dlssFrameTrace,"%u WRITE base=%08X bytes=%u sequence=%llu snapshot=%d\n",++s_dlssTraceEvents,rangeBase,rangeBytes,(unsigned long long)written,int(fullSnapshot));
+
                     if(fullSnapshot)
                     {
                         s_fullCompositeSnapshot.sequence=writewatch::WriteSequence(rangeBase,rangeBytes);
@@ -12206,12 +11883,7 @@ void main()
         };
         std::unordered_map<uint64_t, uint32_t> s_vectorPrev, s_vectorCur;
         std::deque<VectorHistoryEntry> sbPrevPool, sbCurPool;
-        uint32_t s_vectorMatched = 0;
         Image s_vectorImage;
-        Image s_coverageImage;
-        Image s_opacityImage;
-        std::map<std::pair<uint32_t, uint32_t>, Image> s_opacityImages;
-        std::map<std::pair<uint32_t, uint32_t>, Image> s_coverageImages;
         std::map<std::pair<uint32_t, uint32_t>, Image> s_vectorImages;
         uint32_t s_vectorWidth = 0, s_vectorHeight = 0;
         uint64_t s_vectorImageFrame = ~uint64_t(0);
@@ -12236,16 +11908,9 @@ void main()
         }
         bool CaptureDepthNeeded()
         {
-            static const bool diagnostic=[] {
-                const char* names[]={"NFSMW_VECTOR_VIEW","NFSMW_VECTOR_DEBUG","NFSMW_TEMPORAL_TRACE","NFSMW_DLSS_SCENE_TEST","NFSMW_AO_COVERAGE_VIEW","NFSMW_AO_TRACE"};
-                for(auto name:names) { const char* v=std::getenv(name); if(v && v[0] && v[0]!='0') return true; }
-                return false;
-            }();
-            return diagnostic || video::TemporalLiveEnabled() ||
-                (settings::GetInt(settings::Id::MotionBlurType)==4 || settings::GetInt(settings::Id::MotionBlurType)==5) ||
-                false || false;
+            return video::TemporalLiveEnabled() || settings::GetInt(settings::Id::MotionBlurType)==5;
         }
-        void PrepareVectorImage(bool capture, bool ao)
+        void PrepareVectorImage(bool capture)
         {
             if (!capture) { s_vectorImageWritten=false; s_vectorImageReadable=false; s_vectorImageFrame=~uint64_t(0); return; }
             const uint32_t width = uint32_t(s_renderScale.x.EdgeAt(1280));
@@ -12266,24 +11931,6 @@ void main()
                         ToGeneral(image.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
                     }
                     s_vectorImage = image;
-                    auto& coverage = s_coverageImages[{width, height}];
-                    if (!coverage.view)
-                    {
-                        coverage = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, {width, height, 1}, 1,
-                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                            VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
-                        ToGeneral(coverage.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
-                    }
-                    s_coverageImage = coverage;
-                    auto& opacity = s_opacityImages[{width, height}];
-                    if (!opacity.view)
-                    {
-                        opacity = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, {width, height, 1}, 1,
-                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                            VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
-                        ToGeneral(opacity.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
-                    }
-                    s_opacityImage = opacity;
                     s_vectorWidth = width;
                     s_vectorHeight = height;
                     s_vectorPrev.clear();
@@ -12295,12 +11942,6 @@ void main()
                 clear.uint32[0] = 0xFFFFFFFFu;
                 VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
                 vkCmdClearColorImage(s_cmd, s_vectorImage.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
-                if (ao)
-                {
-                    vkCmdClearColorImage(s_cmd, s_coverageImage.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
-                    clear.uint32[0] = 0;
-                    vkCmdClearColorImage(s_cmd, s_opacityImage.image, VK_IMAGE_LAYOUT_GENERAL, &clear, 1, &range);
-                }
                 FullBarrier();
                 s_vectorImageFrame = s_frame;
                 s_vectorImageWritten = false;
@@ -12388,10 +12029,8 @@ void main(){
             if(live)
             {
                 const auto jitter=TemporalJitter(s_frame);
-                if(s_frame%120==0) fprintf(stderr,"[dlss-quality] frame=%llu mode=%u input=%ux%u output=%ux%u jitter=(%.4f,%.4f)\n",(unsigned long long)s_frame,mode,width,height,ow,oh,jitter[0],jitter[1]);
                 bool ok=video::RecordTemporalScene(s_cmd,imgs[0].image,imgs[0].view,imgs[1].image,imgs[1].view,imgs[2].image,imgs[2].view,output.image,output.view,width,height,ow,oh,s_frame,jitter[0],jitter[1]);
                 FullBarrier();
-                if(ok && DlssScanlineStage()==1) {s_dlssRawDiagnostic=output;s_dlssRawW=ow;s_dlssRawH=oh;s_dlssRawFrame=s_frame;}
                 return ok?output.view:VK_NULL_HANDLE;
             }
             Flush();
@@ -12810,23 +12449,12 @@ void main(){
                 }
             }
         }
-        if(DlssTraceActive())
-        {
-            fprintf(s_dlssFrameTrace,"%u DRAW vs=%016llX ps=%016llX count=%u pitch=%u color=%u,%u,%u,%u depth=%u z=%u stencil=%u mask=%X",++s_dlssTraceEvents,(unsigned long long)s_vs->hash,(unsigned long long)s_ps->hash,count,pitch,color[0]?color[0]->base:~0u,color[1]?color[1]->base:~0u,color[2]?color[2]->base:~0u,color[3]?color[3]->base:~0u,depth?depth->base:~0u,unsigned(depthControl.z_enable),unsigned(depthControl.stencil_enable),writeMask);
-            for(uint32_t n=0;n<32;++n)
-            {
-                if(!(((s_vs->info.texture2DMask|s_ps->info.texture2DMask)>>n)&1u)) continue;
-                const uint32_t a=XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+n*6;
-                fprintf(s_dlssFrameTrace," t%u=%08X:%08X:%08X:%08X",n,unsigned(s_regs[a]),unsigned(s_regs[a+1]),unsigned(s_regs[a+2]),unsigned(s_regs[a+3]));
-            }
-            fputc('\n',s_dlssFrameTrace);
-        }
         if(s_fullCompositeGuest && (color[0]==s_fullCompositeGuest || color[1]==s_fullCompositeGuest || color[2]==s_fullCompositeGuest || color[3]==s_fullCompositeGuest))
         {
             if(color[0]==s_fullCompositeGuest && !depth && !color[1] && !color[2] && !color[3] && s_fullCompositeFrame==s_frame && s_ps->hash!=gpu::bloom::kCombinePs && s_ps->hash!=gpu::bloom::kShotCombinePs)
             {
                 color[0]=&s_fullCompositeTarget;
-                if(DlssTraceActive()) fprintf(s_dlssFrameTrace,"%u REDIRECT ps=%016llX host=%ux%u\n",++s_dlssTraceEvents,(unsigned long long)s_ps->hash,s_fullCompositeTarget.width,s_fullCompositeTarget.height);
+
             }
             else {
                 if(s_frame%120==0) fprintf(stderr,"[full-composite] interrupted before resolve depth=%d ps=%016llX sameFrame=%d\n",int(depth!=nullptr),(unsigned long long)s_ps->hash,int(s_fullCompositeFrame==s_frame));
@@ -13295,14 +12923,13 @@ void main(){
             return skip(5, "pipeline creation failed");
         const TextureLayout& layout = *layoutChoice;
         static uint64_t captureFrame=~uint64_t(0);
-        static bool captureDepth=false, captureAo=false, sbVectorMode=false;
+        static bool captureDepth=false, sbVectorMode=false;
         if(captureFrame!=s_frame)
         {
             captureFrame=s_frame;
             captureDepth=CaptureDepthNeeded();
             sbVectorMode=settings::GetInt(settings::Id::MotionBlurType)==5;
-            captureAo=false||false||std::getenv("NFSMW_AO_COVERAGE_VIEW");
-            PrepareVectorImage(captureDepth,captureAo);
+            PrepareVectorImage(captureDepth);
         }
         const bool vectorCompose = captureDepth && s_vectorImageWritten &&
             (s_ps->hash == gpu::bloom::kCombinePs || s_ps->hash == gpu::bloom::kShotCombinePs);
@@ -13333,18 +12960,6 @@ void main(){
             s_textureCache->settingsGeneration = settings::Generation();  // the anisotropy setting, in the samplers
             s_textureCache->generation++;
         }
-        // Apply output/input mip bias only to depth-tested main-scene 2D
-        // material sampling. Never alter UI, bloom, shadow, or resolve samplers.
-        int temporalBiasSteps=0;
-        if(video::TemporalLiveEnabled() && color[0] && depth && color[0]->base==0 && color[0]->pitch==1280 && depthControl.z_enable && !vectorCompose)
-        {
-            static const float factor=[] {const char* v=std::getenv("NFSMW_DLSS_MIP_BIAS"); if(!v) return 1.f; float x=float(std::atof(v)); return std::isfinite(x)?std::clamp(x,0.f,1.5f):1.f;}();
-            uint32_t iw=0,ih=0,ow=0,oh=0;
-            if(video::TemporalDimensions(iw,ih,ow,oh)&&iw&&ow&&iw<ow)
-                temporalBiasSteps=int(std::round(64.f*factor*std::log2(float(iw)/float(ow))));
-            static int lastBias=999;
-            if(lastBias!=temporalBiasSteps) {lastBias=temporalBiasSteps; fprintf(stderr,"[dlss-quality] material mip bias %.3f (%ux%u -> %ux%u)\n",float(temporalBiasSteps)/64.f,iw,ih,ow,oh);}
-        }
         VkDescriptorImageInfo textureInfos[96];
         for (uint32_t d = 0; d < 3; d++)
             for (uint32_t n = 0; n < 32; n++)
@@ -13355,25 +12970,21 @@ void main(){
                 ii = { s_sampler, s_dummy[d].view, VK_IMAGE_LAYOUT_GENERAL };
                 if (!(s_exp & 8))  // NFSMW_GPU_EXP bit 8: placeholders only (texture cost experiment)
                     ii.imageView = GetTexture(n, d == 0 ? TexDim::k2D : d == 1 ? TexDim::k3D : TexDim::kCube, ii.sampler);
-                if(d==0 && temporalBiasSteps && ((layout.psMasks[0]>>n)&1u))
-                    ii.sampler=TemporalMaterialSampler(ii.sampler,temporalBiasSteps);
             }
 
         // One-shot opt-in game scene reconstruction. Run before allocating
         // this draw's ring data, because the test drains the renderer queue.
-        static bool sceneTestDone=false;
         static uint64_t liveFrame=~uint64_t(0);
         static int liveMode=0;
         static VkImageView liveView=VK_NULL_HANDLE;
         const bool liveTemporal=video::TemporalLiveEnabled();
-        static const char* sceneTest=std::getenv("NFSMW_DLSS_SCENE_TEST");
-        if ((liveTemporal || (!sceneTestDone && sceneTest && sceneTest[0]=='1' && s_frame>=1800)) && vectorCompose && (layout.psMasks[0]&1u))
+        if (liveTemporal && vectorCompose && (layout.psMasks[0]&1u))
         {
             const int mode=settings::GetInt(settings::Id::TemporalMode);
-            uint32_t targetW=mode==1?1920:mode==2?1280:mode==3?1114:960;
-            uint32_t targetH=mode==1?1080:mode==2?720:mode==3?626:540;
+            uint32_t targetW=1920;
+            uint32_t targetH=1080;
             uint32_t ow=1920,oh=1080;
-            const bool supported=!liveTemporal||video::TemporalDimensions(targetW,targetH,ow,oh);
+            const bool supported=video::TemporalDimensions(targetW,targetH,ow,oh);
             if(supported && mode>0 && s_vectorWidth==targetW && s_vectorHeight==targetH)
             {
                 for(const auto& [key,t]:s_textures)
@@ -13388,11 +12999,6 @@ void main(){
                                         liveFrame=s_frame; liveMode=mode;
                                         liveView=TestSceneInputs(textureInfos[0],targetW,targetH,true);
                                     }
-                                }
-                                else if(!sceneTestDone)
-                                {
-                                    sceneTestDone=true;
-                                    TestSceneInputs(textureInfos[0],targetW,targetH);
                                 }
                             }
                 if(liveTemporal && liveFrame==s_frame && liveMode==mode && liveView)
@@ -13598,13 +13204,8 @@ void main(){
             color[0]->pitch == 1280 && depthControl.z_enable && depthControl.z_write_enable &&
             count > 6 && ((pc.indexInfo >> 3) & 3u) == 0 &&
             (!VectorHybridEnabled() || (color[0]->width == s_vectorWidth && hostSamples == 1));
-        // AO needs depth, not previous-frame vertex replay. Keep layouts stable for live switching.
-        // Hidden velocity diagnostic remains available for temporal reconstruction development.
-        static const char* historyView = std::getenv("NFSMW_VECTOR_VIEW");
-        // Explicit diagnostic only: do not spend CPU on replay just because
-        // a startup-only DLSS preset was selected.
-        static const bool temporalTrace = [] { const char* v=std::getenv("NFSMW_TEMPORAL_TRACE"); return v && v[0]=='1'; }();
-        const bool needMotionHistory = captureDepth && (liveTemporal || sbVectorMode || temporalTrace || (sceneTest && sceneTest[0]=='1') || (historyView && (historyView[0] == '1' || historyView[0] == '2')));
+        // Only the selected motion/AA methods need previous-frame vertex replay.
+        const bool needMotionHistory = captureDepth && (liveTemporal || sbVectorMode);
         uint32_t historyBytes = 4096;
         if (vectorGeometry && needMotionHistory && !s_vs->info.constRelative && !s_ps->info.constRelative)
         {
@@ -13673,7 +13274,6 @@ void main(){
                 vectorRing = uint32_t(at);
                 memcpy(s_ringHost + at, previousVector->constants.data(), historyBytes);
                 at += historyStride;
-                ++s_vectorMatched;
             }
             if (uploadConstants)
             {
@@ -14060,136 +13660,26 @@ void main(){
             (s_ps->hash == gpu::bloom::kCombinePs || s_ps->hash == gpu::bloom::kShotCombinePs) &&
             (s_vs->info.interpolatorMask & 15u) == 15u;
         const bool hybridCompose = vectorCompose && color[0] && (color[0]->width == s_vectorWidth || color[0]==&s_fullCompositeTarget);
-        // Confirm the real pre-composite source binding and depth extent
-        // before handing the texture to an external reconstruction provider.
-        if (temporalTrace && radialCompose && hybridCompose && (layout.psMasks[0] & 1u) && s_frame % 120 == 0)
-        {
-            xenos::xe_gpu_texture_fetch_t fetch;
-            memcpy(&fetch, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], sizeof(fetch));
-            const uint32_t address=(fetch.base_address << 12) & 0x1FFFFFFF;
-            if (FILE* f=fopen("TemporalInputs.log","a"))
-            {
-                fprintf(f,"frame=%llu sceneGuest=%ux%u depth=%ux%u matched=%u tracked=%zu\n",
-                    (unsigned long long)s_frame,fetch.size_2d.width+1,fetch.size_2d.height+1,s_vectorWidth,s_vectorHeight,s_vectorMatched,s_vectorCur.size());
-                for (const auto& [key,t] : s_textures)
-                    if (t && t->guestStart == address)
-                        for (const auto& [swizzle,view] : t->views)
-                            if (view == textureInfos[0].imageView)
-                                fprintf(f,"sceneHost=%ux%u format=%u scaled=%d\n",t->width,t->height,unsigned(t->format),int(t->scaled));
-                fclose(f);
-            }
-        }
-        // Opt-in ordered scene draw trace; no changes to blend state or pass order.
-        static const bool sbTraceAo=std::getenv("NFSMW_AO_TRACE")!=nullptr;
-        if (sbTraceAo && s_frame % 120 == 0 && color[0] &&
-            (color[0]->base == 0 || radialCompose || hybridCompose))
-        {
-            static uint64_t traceFrame = ~uint64_t(0);
-            static uint32_t traceDraw = 0;
-            if (traceFrame != s_frame) { traceFrame = s_frame; traceDraw = 0; }
-            if (FILE* f = fopen("AOTrace.log", "a"))
-            {
-                fprintf(f, "frame=%llu draw=%u vs=%016llx ps=%016llx target=%u pitch=%u width=%u depth=%d ztest=%d zwrite=%d blend=%08x mask=%x count=%u capture=%d compose=%d\\n",
-                    (unsigned long long)s_frame, traceDraw++, (unsigned long long)s_vs->hash,
-                    (unsigned long long)s_ps->hash, unsigned(color[0]->base), unsigned(color[0]->pitch),
-                    unsigned(color[0]->width), int(depth != nullptr), int(depthControl.z_enable),
-                    int(depthControl.z_write_enable), unsigned(key.blend[0]), unsigned(key.colorMask),
-                    unsigned(count), int(vectorGeometry), int(radialCompose || hybridCompose));
-                fclose(f);
-            }
-        }
-        static const char* aoDiagEnv = std::getenv("NFSMW_AO_COVERAGE_VIEW");
-        const unsigned aoDiagMode = aoDiagEnv && aoDiagEnv[0] >= '1' && aoDiagEnv[0] <= '3' ? unsigned(aoDiagEnv[0] - '0') : 0u;
-        const bool broadAoCapture = aoDiagMode != 0 && std::getenv("NFSMW_AO_COVERAGE_BROAD");
-        if (captureAo && captureDepth && !vectorCompose && color[0] && depth &&
-            color[0]->base == 0 && color[0]->pitch == 1280 && color[0]->width == s_vectorWidth &&
-            hostSamples == 1 && depthControl.z_enable && !depthControl.z_write_enable &&
-            (key.colorMask & 7u) && (broadAoCapture ? key.blend[0] != ~0u : (key.blend[0] & 0x1FFF1FFFu) == 0x07060706u) &&
-            (false || aoDiagMode != 0))
-        {
-            pc.flags |= 16u;
-            pc.vfRedirect[2][3] = uint32_t(std::clamp(settings::GetInt(settings::Id::AoProtection), 0, 2));
-            s_vectorImageReadable = false;
-        }
         const int blurMode = settings::GetInt(settings::Id::MotionBlurType);
-        static const char* diagnosticView = std::getenv("NFSMW_VECTOR_VIEW");
-        const bool diagnostic = diagnosticView && (diagnosticView[0] == '1' || diagnosticView[0] == '2');
-        const bool vectorOnly = diagnostic;
-        if ((vectorOnly || blurMode == 2) && (radialCompose || hybridCompose)) pc.flags |= 1024u;
-        uint32_t blurStrength = 100;
-        if (radialCompose || hybridCompose)
+        if (radialCompose)
         {
-            uint32_t regionW = 0, regionH = 0;
-            video::FrameRegion(regionW, regionH);
-            const float factor = regionH ? std::clamp(float(regionH) / 1080.0f, 0.5f, 2.0f) : 1.0f;
-            blurStrength = uint32_t(float(std::clamp(settings::GetInt(settings::Id::MotionBlurStrength), 0, 400)) * factor + 0.5f);
-            if (hybridCompose)
-            {
-                if (vectorOnly) pc.flags |= 512u;
-                static const char* view = std::getenv("NFSMW_VECTOR_VIEW");
-                if (view && view[0] == '1') pc.flags |= 2048u;
-                if (view && view[0] == '2') pc.flags |= 4096u;
-                if (std::getenv("NFSMW_VECTOR_AMPLIFY")) pc.flags |= 8192u;
-                const bool aoView = false && !diagnostic;
-                if (false || aoView) pc.flags |= 16384u;
-                if (aoView) pc.flags |= 16u;
-                if (aoDiagMode != 0 && !diagnostic)
-                {
-                    pc.flags |= 16384u | 16u;
-                    pc.flags |= aoDiagMode << 11;
-                }
-                pc.flags |= uint32_t(std::clamp(settings::GetInt(settings::Id::ObjectShutter), 0, 200) / 50) << 26;
-                
-                pc.vfRedirect[2][3] = uint32_t(std::clamp(settings::GetInt(settings::Id::AoProtection), 0, 2));
-                pc.vfRedirect[2][3] |= uint32_t(std::clamp(settings::GetInt(settings::Id::AoIntensity),0,100)/5)<<2;
-                if(settings::GetInt(settings::Id::MotionBlurQuality)>=16) pc.vfRedirect[2][3] |= 16777216u;
-                pc.vfRedirect[2][3] |= uint32_t(std::clamp(settings::GetInt(settings::Id::ChromaticAberration),0,100)) << 25;
-                if ((blurMode == 4 || blurMode == 5) && radialCompose && !diagnostic)
-                {
-                    pc.flags |= 1024u; // neutralize original radial groups, preserve stock composite
-                    const bool modernView = settings::GetBool(settings::Id::ModernMask);
-                    pc.vfRedirect[2][3] |= (modernView ? 2u : (blurMode == 5 ? 3u : 1u)) << 8;
-                    static const bool modernV2 = std::getenv("NFSMW_MODERN_V2") != nullptr;
-                    if (modernV2 || blurMode == 5) pc.vfRedirect[2][3] |= 1024u;
-                    pc.vfRedirect[2][3] |= uint32_t(std::clamp(settings::GetInt(settings::Id::ModernFocus),0,100)) << 11;
-                }
-            }
-            if (std::getenv("NFSMW_VECTOR_LOG") && s_frame % 120 == 0)
-            {
-                if (FILE* f = fopen("VectorHybrid.log", "a"))
-                {
-                    fprintf(f, "compose frame %llu active=%d written=%d target=%u velocity=%ux%u flags=%x strength=%u\n", (unsigned long long)s_frame, int(hybridCompose), int(s_vectorImageWritten), color[0] ? color[0]->width : 0u, s_vectorWidth, s_vectorHeight, pc.flags, blurStrength);
-                    fclose(f);
-                }
-            }
-            if (blurMode == 2 || (vectorOnly && radialCompose && !hybridCompose)) blurStrength = 0;
-            if (radialCompose && blurStrength != 100) pc.flags |= 32u;
-            pc.flags |= blurStrength << 16;
-        }
-        if(radialCompose && color[0]==&s_fullCompositeTarget && liveTemporal)
-        {
-            static const int treatment=[] {const char* v=std::getenv("NFSMW_DLSS_TREATMENT");return v?std::clamp(std::atoi(v),0,2):0;}();
-            if(treatment && liveView && liveFrame==s_frame && textureInfos[0].imageView==liveView)
-            {
-                pc.vfRedirect[2][3]|=4194304u;
-                if(treatment==2) {pc.vfRedirect[2][3]|=8388608u; pc.flags &= ~(16384u|32768u|512u); pc.vfRedirect[2][3]&=~768u;}
-                if(s_frame%120==0) fprintf(stderr,"[dlss-treatment] mode=%d\n",treatment);
-            }
-            static const bool exactScene=[] {const char* v=std::getenv("NFSMW_DLSS_EXACT_SCENE");return !v||v[0]!='0';}();
-            if(exactScene && liveView && liveFrame==s_frame && textureInfos[0].imageView==liveView)
-            {
-                pc.vfRedirect[2][3]|=2097152u;
-                if(s_frame%120==0) fprintf(stderr,"[dlss-quality] exact reconstructed center tap, explicit LOD zero\n");
-            }
-            static const float align=[] {const char* v=std::getenv("NFSMW_DLSS_PIXEL_CENTER");if(!v)return 0.f;float x=float(std::atof(v));return std::isfinite(x)?std::clamp(x,-1.f,1.f):0.f;}();
-            uint32_t iw=0,ih=0,ow=0,oh=0;
-            if(align!=0.f && video::TemporalDimensions(iw,ih,ow,oh) && iw&&ih&&ow&&oh && iw<ow)
-            {
-                const float dx=align*(0.5f/float(ow)-0.5f/float(iw)),dy=align*(0.5f/float(oh)-0.5f/float(ih));
-                pc.vfRedirect[2][3]|=1048576u;
-                memcpy(&pc.vfRedirect[0][3],&dx,4);memcpy(&pc.vfRedirect[1][3],&dy,4);
-                if(s_frame%120==0)fprintf(stderr,"[dlss-scanline] pixel center offset %.7f %.7f\n",dx,dy);
-            }
+            const auto percent = [](settings::Id id) { return uint32_t(std::clamp(settings::GetInt(id),0,100)); };
+            if (blurMode == 2) pc.flags |= 1024u;
+            if (blurMode == 5 && hybridCompose) pc.flags |= 512u;
+            uint32_t regionW=0, regionH=0;
+            video::FrameRegion(regionW,regionH);
+            const float factor=regionH?std::clamp(float(regionH)/1080.0f,0.5f,2.0f):1.0f;
+            const uint32_t strength=blurMode==2?0u:uint32_t(float(std::clamp(settings::GetInt(settings::Id::MotionBlurStrength),0,400))*factor+0.5f);
+            if(strength!=100) pc.flags |= 32u;
+            pc.flags |= strength << 16u;
+            pc.vfRedirect[2][3] = percent(settings::Id::PeripheralDefocus)
+                | (percent(settings::Id::DefocusRadius)<<7u)
+                | (percent(settings::Id::CaRadius)<<14u)
+                | (percent(settings::Id::ChromaticAberration)<<25u);
+            if(settings::GetInt(settings::Id::MotionBlurQuality)>=16) pc.vfRedirect[2][3] |= 16777216u;
+            if(liveTemporal && liveView && liveFrame==s_frame && textureInfos[0].imageView==liveView)
+                pc.vfRedirect[2][3] |= 2097152u;
+            pc.vfRedirect[3][3] = percent(settings::Id::DlaaSharpness) | (percent(settings::Id::Vignette)<<8u);
         }
         if (s_ps->hash == gpu::bloom::kShotCombinePs && settings::GetBool(settings::Id::EnhancedDof))
             pc.flags |= 64u;
@@ -15258,8 +14748,6 @@ void main(){
                 wds.pImageInfo = &textureInfos[d * 32 + n];
             }
         VkDescriptorImageInfo vectorInfo{VK_NULL_HANDLE, captureDepth && s_vectorImage.view ? s_vectorImage.view : s_dummyStorage.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo coverageInfo{VK_NULL_HANDLE, captureAo && s_coverageImage.view ? s_coverageImage.view : s_dummyStorage.view, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo opacityInfo{VK_NULL_HANDLE, captureAo && s_opacityImage.view ? s_opacityImage.view : s_dummyStorage.view, VK_IMAGE_LAYOUT_GENERAL};
         if (VectorHybridEnabled())
         {
             VkWriteDescriptorSet& wds = writes[writeCount++];
@@ -15268,18 +14756,6 @@ void main(){
             wds.descriptorCount = 1;
             wds.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             wds.pImageInfo = &vectorInfo;
-            VkWriteDescriptorSet& coverage = writes[writeCount++];
-            coverage = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-            coverage.dstBinding = 125;
-            coverage.descriptorCount = 1;
-            coverage.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-            coverage.pImageInfo = &coverageInfo;
-            VkWriteDescriptorSet& opacity = writes[writeCount++];
-            opacity = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-            opacity.dstBinding = 124;
-            opacity.descriptorCount = 1;
-            opacity.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-            opacity.pImageInfo = &opacityInfo;
         }
         if (uiMaskInfo.imageView)
         {
@@ -15768,11 +15244,6 @@ void main(){
             snapshot.format==pc.format&&(pc.swizzle&511u)==identity;
         if(FullCompositeEnabled() && s_fullCompositeFrame==s_frame && !full && between==0.f && s_frame%120==0)
             fprintf(stderr,"[full-composite] present rejected frame=%llu snapshotFrame=%llu base=%08X/%08X bytes=%u/%u seq=%llu/%llu format=%u/%u endian=%u/%u swizzle=%u/%u size=%ux%u debug=%d\n",(unsigned long long)s_frame,(unsigned long long)snapshot.frame,pc.base,snapshot.base,frontBytes,snapshot.bytes,(unsigned long long)writewatch::WriteSequence(pc.base,frontBytes),(unsigned long long)snapshot.sequence,pc.format,snapshot.format,pc.endian,snapshot.endian,pc.swizzle&511u,identity,width,height,int(showTexture[0]!=0));
-        if(DlssTraceActive() && between==0.f)
-        {
-            fprintf(s_dlssFrameTrace,"%u PRESENT base=%08X bytes=%u format=%u endian=%u swizzle=%u size=%ux%u tiled=%u full=%d scaled=%d snapshot=%08X snapshotSeq=%llu frontSeq=%llu snapshotFrame=%llu\n",++s_dlssTraceEvents,pc.base,frontBytes,pc.format,pc.endian,pc.swizzle,width,height,pc.tiled,int(full),int(scaled),snapshot.base,(unsigned long long)snapshot.sequence,(unsigned long long)writewatch::WriteSequence(pc.base,frontBytes),(unsigned long long)snapshot.frame);
-            fflush(s_dlssFrameTrace);
-        }
         if(full) scaled=true;
         uint32_t outW = full?snapshot.width:scaled ? s_scaled.scale.x.Size(width) : width, outH = full?snapshot.height:scaled ? s_scaled.scale.y.Size(height) : height;
         const bool b = between != 0.0f;
@@ -15843,15 +15314,7 @@ void main(){
         if(full)
         {
             VkImageCopy copy{};copy.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.dstSubresource=copy.srcSubresource;copy.extent={outW,outH,1};
-            VkImage diagnosticSource=snapshot.image.image;
-            int stage=0;
-            if(DlssScanlineStage()==1 && s_dlssRawFrame==s_frame && s_dlssRawW==outW && s_dlssRawH==outH && s_dlssRawDiagnostic.image)
-            {diagnosticSource=s_dlssRawDiagnostic.image;stage=1;}
-            if(DlssScanlineStage()==2 && s_dlssPreHudFrame==s_frame && s_dlssPreHudW==outW && s_dlssPreHudH==outH && s_dlssPreHudDiagnostic.image)
-            {diagnosticSource=s_dlssPreHudDiagnostic.image;stage=2;}
-            vkCmdCopyImage(s_cmd,diagnosticSource,VK_IMAGE_LAYOUT_GENERAL,front.image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
-            if(s_frame%120==0 && DlssScanlineStage()) fprintf(stderr,"[dlss-scanline] requested=%d displayed=%d frame=%llu\n",DlssScanlineStage(),stage,(unsigned long long)s_frame);
-            if(s_frame%120==0)fprintf(stderr,"[full-composite] presented %ux%u base %08X\n",outW,outH,pc.base);
+            vkCmdCopyImage(s_cmd,snapshot.image.image,VK_IMAGE_LAYOUT_GENERAL,front.image,VK_IMAGE_LAYOUT_GENERAL,1,&copy);
         }
         else
         {
@@ -16066,28 +15529,12 @@ void main(){
     void OnSwap(uint64_t frame)
     {
         if(s_vk) FinishFullComposite();
-        if(s_dlssFrameTrace && s_dlssTraceFrame==s_frame)
-        {
-            fprintf(s_dlssFrameTrace,"END frame=%llu events=%u truncated=%d\n",(unsigned long long)s_frame,s_dlssTraceEvents,int(s_dlssTraceEvents>=4096));
-            fflush(s_dlssFrameTrace);
-            s_dlssTraceFrame=~uint64_t(0);
-            if(s_dlssTraceFrames>=12) {fclose(s_dlssFrameTrace);s_dlssFrameTrace=nullptr;}
-        }
         HfrDrawMatchSwap(frame);  // DIAG (v0.1.5 HFR scoping)
-        if (!s_vectorCur.empty() || !s_vectorPrev.empty() || s_vectorMatched)
+        if (!s_vectorCur.empty() || !s_vectorPrev.empty())
         {
-            if (std::getenv("NFSMW_VECTOR_LOG") && frame % 120 == 0)
-            {
-                if (FILE* f = fopen("VectorHybrid.log", "a"))
-                {
-                    fprintf(f, "frame %llu replayed %u tracked %zu\n", (unsigned long long)frame, s_vectorMatched, s_vectorCur.size());
-                    fclose(f);
-                }
-            }
             s_vectorPrev.swap(s_vectorCur);
             sbPrevPool.swap(sbCurPool);
             s_vectorCur.clear();
-            s_vectorMatched = 0;
         }
         ShadowAbOnSwap();
         if (s_vk)
