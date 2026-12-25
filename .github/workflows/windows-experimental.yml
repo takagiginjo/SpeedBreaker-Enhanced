@@ -195,7 +195,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cmake -S . --preset windows-clang "-DCMAKE_PREFIX_PATH=$env:SB_DEPS" "-DFFMPEG_XMA=$env:SB_DEPS/ffmpeg-xma" "-DVulkan_INCLUDE_DIR=$env:SB_DEPS/include" "-DSB_BUILD_LABEL=Enhanced 0.2.8 Optimized EXP"
+          cmake -S . --preset windows-clang "-DCMAKE_PREFIX_PATH=$env:SB_DEPS" "-DFFMPEG_XMA=$env:SB_DEPS/ffmpeg-xma" "-DVulkan_INCLUDE_DIR=$env:SB_DEPS/include" "-DSB_BUILD_LABEL=Enhanced 028 Optimized EXP"
           cmake --build build/windows --target SpeedBreaker --parallel 2
           $exe = Get-ChildItem build/windows -Recurse -Filter SpeedBreaker.exe | Select-Object -First 1
           if (!$exe) { throw 'SpeedBreaker.exe missing' }
